@@ -1,0 +1,6 @@
+{
+  "name": "Solace",
+  "description": "Futuristic minimalist AI voice and chat assistant featuring a reactive cyan dot-matrix visualizer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
