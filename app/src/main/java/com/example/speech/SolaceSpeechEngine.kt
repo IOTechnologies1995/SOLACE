@@ -31,7 +31,8 @@ private const val TAG = "SolaceSpeechEngine"
 /**
  * Coordinates fluid sentence-by-sentence Android TextToSpeech output and real-time
  * SpeechRecognizer voice capture, publishing smooth acoustic energy values for the
- * Solace dot-matrix visualizer.
+ * Solace dot-matrix visualizer. Includes graceful visual cadence fallback when
+ * device/emulator TTS engines are unavailable.
  */
 class SolaceSpeechEngine(
     private val context: Context
@@ -41,16 +42,21 @@ class SolaceSpeechEngine(
 
     private var tts: TextToSpeech? = null
     private var isTtsReady = false
+    private var ttsUnavailable = false
     private var speechRate = 1.02f
     private var speechPitch = 0.98f
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var onFinalTranscript: ((String) -> Unit)? = null
     private var onListeningError: ((String) -> Unit)? = null
+    private var listeningWatchdogJob: Job? = null
 
     private var speakingPulseJob: Job? = null
-    private val pendingUtterances = ArrayDeque<Pair<String, String>>() // id to text
+    private var fallbackCadenceJob: Job? = null
+    private val pendingUtterances = ArrayDeque<Pair<String, String>>()
+    private val fallbackQueue = ArrayDeque<String>()
     private var activeUtteranceCount = 0
+    private var ttsActuallyStartedCurrentUtterance = false
     private var wordPulseBoost = 0f
 
     private val _isSpeaking = MutableStateFlow(false)
@@ -69,26 +75,44 @@ class SolaceSpeechEngine(
     val activeSpokenPhrase: StateFlow<String> = _activeSpokenPhrase.asStateFlow()
 
     val isRecognitionAvailable: Boolean
-        get() = SpeechRecognizer.isRecognitionAvailable(context)
+        get() = try {
+            SpeechRecognizer.isRecognitionAvailable(context)
+        } catch (e: Exception) {
+            false
+        }
 
     init {
-        tts = TextToSpeech(context.applicationContext, this)
+        try {
+            tts = TextToSpeech(context.applicationContext, this)
+        } catch (e: Exception) {
+            Log.e(TAG, "Unable to construct TextToSpeech", e)
+            ttsUnavailable = true
+        }
     }
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            val engine = tts ?: return
-            val langResult = engine.setLanguage(Locale.US)
-            if (langResult != TextToSpeech.LANG_MISSING_DATA &&
-                langResult != TextToSpeech.LANG_NOT_SUPPORTED
-            ) {
-                selectMostNaturalVoice(engine)
+            val engine = tts ?: run {
+                ttsUnavailable = true
+                return
             }
+            val langResult = engine.setLanguage(Locale.US)
+            if (langResult == TextToSpeech.LANG_MISSING_DATA ||
+                langResult == TextToSpeech.LANG_NOT_SUPPORTED
+            ) {
+                Log.w(TAG, "TTS US English voice data missing/unsupported (code=$langResult); enabling visual cadence fallback.")
+                ttsUnavailable = true
+                drainPendingToVisualCadence()
+                return
+            }
+
+            selectMostNaturalVoice(engine)
             engine.setSpeechRate(speechRate)
             engine.setPitch(speechPitch)
             engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {
                     scope.launch {
+                        ttsActuallyStartedCurrentUtterance = true
                         _isSpeaking.value = true
                         wordPulseBoost = 0.85f
                         startSpeakingEnvelope()
@@ -102,7 +126,6 @@ class SolaceSpeechEngine(
                     frame: Int
                 ) {
                     scope.launch {
-                        // Accentuate dot-matrix energy at every word onset for fluid visual sync
                         val wordLengthFactor = ((end - start).coerceIn(2, 12) / 12f)
                         wordPulseBoost = (0.55f + wordLengthFactor * 0.45f).coerceIn(0.45f, 1.0f)
                     }
@@ -111,7 +134,7 @@ class SolaceSpeechEngine(
                 override fun onDone(utteranceId: String?) {
                     scope.launch {
                         activeUtteranceCount = (activeUtteranceCount - 1).coerceAtLeast(0)
-                        if (activeUtteranceCount == 0) {
+                        if (activeUtteranceCount == 0 && fallbackQueue.isEmpty()) {
                             finishSpeakingState()
                         }
                     }
@@ -121,7 +144,7 @@ class SolaceSpeechEngine(
                 override fun onError(utteranceId: String?) {
                     scope.launch {
                         activeUtteranceCount = (activeUtteranceCount - 1).coerceAtLeast(0)
-                        if (activeUtteranceCount == 0) {
+                        if (activeUtteranceCount == 0 && fallbackQueue.isEmpty()) {
                             finishSpeakingState()
                         }
                     }
@@ -131,16 +154,19 @@ class SolaceSpeechEngine(
                     scope.launch {
                         Log.w(TAG, "TTS error code=$errorCode for utterance=$utteranceId")
                         activeUtteranceCount = (activeUtteranceCount - 1).coerceAtLeast(0)
-                        if (activeUtteranceCount == 0) {
+                        if (activeUtteranceCount == 0 && fallbackQueue.isEmpty()) {
                             finishSpeakingState()
                         }
                     }
                 }
             })
             isTtsReady = true
+            ttsUnavailable = false
             flushPendingUtterances()
         } else {
-            Log.e(TAG, "TextToSpeech initialization failed with status=$status")
+            Log.w(TAG, "TextToSpeech init failed (status=$status); enabling visual cadence fallback.")
+            ttsUnavailable = true
+            drainPendingToVisualCadence()
         }
     }
 
@@ -189,15 +215,29 @@ class SolaceSpeechEngine(
             stopSpeaking()
         }
 
-        val id = UUID.randomUUID().toString()
         _activeSpokenPhrase.value = clean
 
+        if (ttsUnavailable) {
+            enqueueVisualCadence(clean)
+            return
+        }
+
+        val id = UUID.randomUUID().toString()
         if (!isTtsReady) {
             pendingUtterances.addLast(id to clean)
+            // If TTS takes longer than 1.2s to initialize on an emulator, animate visually so dots still respond
+            scope.launch {
+                delay(1200L)
+                if (!isTtsReady && pendingUtterances.isNotEmpty()) {
+                    ttsUnavailable = true
+                    drainPendingToVisualCadence()
+                }
+            }
             return
         }
 
         activeUtteranceCount++
+        ttsActuallyStartedCurrentUtterance = false
         _isSpeaking.value = true
         startSpeakingEnvelope()
 
@@ -205,13 +245,61 @@ class SolaceSpeechEngine(
         val params = Bundle().apply {
             putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
         }
-        val result = tts?.speak(clean, mode, params, id)
+        val result = tts?.speak(clean, mode, params, id) ?: TextToSpeech.ERROR
         if (result == TextToSpeech.ERROR) {
             activeUtteranceCount = (activeUtteranceCount - 1).coerceAtLeast(0)
+            enqueueVisualCadence(clean)
+        } else {
+            // Watchdog in case an emulator TTS engine accepts speak() but never fires onDone
+            val estimatedMs = estimateSpeechDurationMs(clean)
+            scope.launch {
+                delay(estimatedMs + 3500L)
+                if (!ttsActuallyStartedCurrentUtterance && activeUtteranceCount > 0) {
+                    activeUtteranceCount = (activeUtteranceCount - 1).coerceAtLeast(0)
+                    if (activeUtteranceCount == 0 && fallbackQueue.isEmpty()) {
+                        finishSpeakingState()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun drainPendingToVisualCadence() {
+        while (pendingUtterances.isNotEmpty()) {
+            val (_, text) = pendingUtterances.removeFirst()
+            enqueueVisualCadence(text)
+        }
+    }
+
+    private fun enqueueVisualCadence(text: String) {
+        fallbackQueue.addLast(text)
+        if (fallbackCadenceJob?.isActive == true) return
+        fallbackCadenceJob = scope.launch {
+            while (isActive && fallbackQueue.isNotEmpty()) {
+                val phrase = fallbackQueue.removeFirst()
+                _activeSpokenPhrase.value = phrase
+                _isSpeaking.value = true
+                startSpeakingEnvelope()
+                val words = phrase.split(" ").filter { it.isNotBlank() }
+                val msPerWord = (340f / speechRate).toLong().coerceIn(180L, 480L)
+                for (word in words) {
+                    if (!isActive || !_isSpeaking.value) break
+                    val weight = (word.length.coerceIn(2, 11) / 11f)
+                    wordPulseBoost = (0.50f + weight * 0.50f).coerceIn(0.45f, 1.0f)
+                    delay(msPerWord)
+                }
+                delay(180L)
+            }
             if (activeUtteranceCount == 0) {
                 finishSpeakingState()
             }
         }
+    }
+
+    private fun estimateSpeechDurationMs(text: String): Long {
+        val wordCount = text.split(Regex("\\s+")).count { it.isNotBlank() }.coerceAtLeast(1)
+        val msPerWord = (370f / speechRate).toLong().coerceIn(200L, 550L)
+        return (wordCount * msPerWord).coerceAtLeast(1200L)
     }
 
     private fun flushPendingUtterances() {
@@ -223,8 +311,15 @@ class SolaceSpeechEngine(
 
     fun stopSpeaking() {
         pendingUtterances.clear()
+        fallbackQueue.clear()
+        fallbackCadenceJob?.cancel()
+        fallbackCadenceJob = null
         activeUtteranceCount = 0
-        tts?.stop()
+        try {
+            tts?.stop()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error stopping TTS", e)
+        }
         finishSpeakingState()
     }
 
@@ -233,7 +328,6 @@ class SolaceSpeechEngine(
         speakingPulseJob = scope.launch {
             var t = 0f
             while (isActive && _isSpeaking.value) {
-                // Blend natural syllable cadence with word-onset boosts from UtteranceProgressListener
                 val harmonic = (
                     0.46f +
                         0.26f * sin(t * 7.8f) +
@@ -267,29 +361,33 @@ class SolaceSpeechEngine(
     ) {
         stopSpeaking()
         if (!isRecognitionAvailable) {
-            onError("Voice recognition service is unavailable on this device. Use the text box below.")
+            onError("Voice recognition service is unavailable on this device. Type in the text box below.")
             return
         }
 
         onFinalTranscript = onResult
         onListeningError = onError
         _partialTranscript.value = ""
+        listeningWatchdogJob?.cancel()
 
         try {
             speechRecognizer?.destroy()
+            var readyFired = false
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext).apply {
                 setRecognitionListener(object : RecognitionListener {
                     override fun onReadyForSpeech(params: Bundle?) {
+                        readyFired = true
+                        listeningWatchdogJob?.cancel()
                         _isListening.value = true
                         _voiceEnergy.value = 0.22f
                     }
 
                     override fun onBeginningOfSpeech() {
+                        readyFired = true
                         _isListening.value = true
                     }
 
                     override fun onRmsChanged(rmsdB: Float) {
-                        // Normalize typical SpeechRecognizer RMS range (-2 dB to 10 dB) into 0.15..1.0
                         val normalized = ((rmsdB + 2f) / 12f).coerceIn(0.12f, 1.0f)
                         val prev = _voiceEnergy.value
                         _voiceEnergy.value = prev + (normalized - prev) * 0.45f
@@ -303,24 +401,24 @@ class SolaceSpeechEngine(
                     }
 
                     override fun onError(error: Int) {
+                        listeningWatchdogJob?.cancel()
                         _isListening.value = false
                         _voiceEnergy.value = 0f
                         val message = when (error) {
-                            SpeechRecognizer.ERROR_AUDIO -> "Audio recording error. Please try again."
+                            SpeechRecognizer.ERROR_AUDIO -> "Audio recording error. You can type below instead."
                             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required."
                             SpeechRecognizer.ERROR_NETWORK,
                             SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error during voice capture."
                             SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that. Tap the mic or type below."
-                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected."
-                            SpeechRecognizer.ERROR_CLIENT -> ""
-                            else -> "Voice input paused. You can type your message below."
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected. Tap the mic or type below."
+                            SpeechRecognizer.ERROR_CLIENT -> "Voice recognition isn't active on this device. Use the text box below."
+                            else -> "Voice input paused (code $error). You can type below."
                         }
-                        if (message.isNotBlank()) {
-                            onListeningError?.invoke(message)
-                        }
+                        onListeningError?.invoke(message)
                     }
 
                     override fun onResults(results: Bundle?) {
+                        listeningWatchdogJob?.cancel()
                         _isListening.value = false
                         _voiceEnergy.value = 0f
                         val spoken = results
@@ -360,6 +458,15 @@ class SolaceSpeechEngine(
             }
             _isListening.value = true
             speechRecognizer?.startListening(intent)
+
+            // Guard against emulators where RecognitionService binds but never responds
+            listeningWatchdogJob = scope.launch {
+                delay(4000L)
+                if (_isListening.value && !readyFired) {
+                    stopListening()
+                    onListeningError?.invoke("Voice recognition didn't respond. Type your message below.")
+                }
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start SpeechRecognizer", e)
             _isListening.value = false
@@ -369,6 +476,8 @@ class SolaceSpeechEngine(
     }
 
     fun stopListening() {
+        listeningWatchdogJob?.cancel()
+        listeningWatchdogJob = null
         try {
             speechRecognizer?.stopListening()
         } catch (e: Exception) {

@@ -169,8 +169,12 @@ fun SolaceInputDock(
 
                 BasicTextField(
                     value = displayedValue,
-                    onValueChange = { if (!isListening) onInputChange(it) },
-                    enabled = !isListening,
+                    onValueChange = { newValue ->
+                        if (isListening) {
+                            onStopClick()
+                        }
+                        onInputChange(newValue)
+                    },
                     textStyle = MaterialTheme.typography.bodyLarge.copy(color = SolaceWhite),
                     cursorBrush = SolidColor(SolaceCyan),
                     maxLines = 4,

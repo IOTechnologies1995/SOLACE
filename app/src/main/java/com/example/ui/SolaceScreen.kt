@@ -46,6 +46,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -135,7 +136,7 @@ fun SolaceScreen(
         val notice = state.statusBanner
         if (!notice.isNullOrBlank()) {
             snackbarHostState.showSnackbar(notice)
-            viewModel.clearStatusAndError()
+            viewModel.clearStatusBanner()
         }
     }
 
@@ -203,8 +204,18 @@ fun SolaceScreen(
                             color = SolaceError,
                             modifier = Modifier.weight(1f)
                         )
+                        TextButton(
+                            onClick = viewModel::retryLastPrompt,
+                            modifier = Modifier.testTag("solace_retry_button")
+                        ) {
+                            Text(
+                                text = "Retry",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = SolaceCyan
+                            )
+                        }
                         IconButton(
-                            onClick = viewModel::clearStatusAndError,
+                            onClick = viewModel::clearError,
                             modifier = Modifier.size(48.dp)
                         ) {
                             Icon(

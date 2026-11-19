@@ -56,6 +56,7 @@ class SolaceViewModel(
 
     private val isGenerating = MutableStateFlow(false)
     private var generationJob: Job? = null
+    private var lastSubmittedPrompt: String? = null
 
     init {
         viewModelScope.launch {
@@ -115,6 +116,7 @@ class SolaceViewModel(
     fun sendPrompt(prompt: String) {
         val cleanPrompt = prompt.trim()
         if (cleanPrompt.isBlank()) return
+        lastSubmittedPrompt = cleanPrompt
 
         generationJob?.cancel()
         speechEngine.stopListening()
@@ -216,10 +218,12 @@ class SolaceViewModel(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Solace generation failed", e)
+                val detail = e.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: "${e.javaClass.simpleName}: Unable to reach Solace right now."
                 finalizeOnError(
                     assistantPlaceholder.id,
                     fullResponse.toString(),
-                    e.localizedMessage ?: "Unable to reach Solace right now."
+                    detail
                 )
             } finally {
                 isGenerating.value = false
@@ -336,8 +340,17 @@ class SolaceViewModel(
         _uiState.update { it.copy(isSettingsOpen = false) }
     }
 
-    fun clearStatusAndError() {
-        _uiState.update { it.copy(errorMessage = null, statusBanner = null) }
+    fun clearError() {
+        _uiState.update { it.copy(errorMessage = null) }
+    }
+
+    fun clearStatusBanner() {
+        _uiState.update { it.copy(statusBanner = null) }
+    }
+
+    fun retryLastPrompt() {
+        val prompt = lastSubmittedPrompt ?: return
+        sendPrompt(prompt)
     }
 
     fun showStatusNotice(message: String) {
