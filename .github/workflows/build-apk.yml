@@ -1,0 +1,62 @@
+name: Build SOLACE APK
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: android-apk
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Use runner Android SDK
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$SDKMANAGER"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-36.1" "build-tools;36.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+      - name: Prepare signing for experimental builds
+        env:
+          SOLACE_KEYSTORE: ${{ secrets.APK_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$SOLACE_KEYSTORE" ]; then
+            printf '%s' "$SOLACE_KEYSTORE" | base64 --decode > debug.keystore
+          elif [ ! -f debug.keystore ]; then
+            keytool -genkeypair -keystore debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=SOLACE Experimental"
+          fi
+      - name: Prepare environment
+        env:
+          FIREBASE_CONFIG: ${{ secrets.FIREBASE_GOOGLE_SERVICES_JSON }}
+        run: |
+          [ -f .env ] || cp .env.example .env || touch .env
+          if [ -n "$FIREBASE_CONFIG" ]; then
+            printf '%s' "$FIREBASE_CONFIG" > app/google-services.json
+          fi
+      - name: Compile APK
+        run: gradle :app:assembleDebug --no-daemon --no-configuration-cache -Djava.awt.headless=true -Pksp.useKSP2=true
+      - name: Prepare download
+        run: cp app/build/outputs/apk/debug/app-debug.apk SOLACE.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SOLACE-APK
+          path: SOLACE.apk
+      - name: Publish experimental release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "alpha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" SOLACE.apk --target "$GITHUB_SHA" --title "SOLACE Alpha ${GITHUB_RUN_NUMBER}" --prerelease --notes "Experimental debug APK. Without a persistent signing key, subsequent builds may require uninstalling the previous version."
