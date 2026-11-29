@@ -44,19 +44,8 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.AssistantPhase
-import com.example.ui.theme.SolaceBlack
-import com.example.ui.theme.SolaceCyan
-import com.example.ui.theme.SolaceDeepCyan
-import com.example.ui.theme.SolaceGraphite
-import com.example.ui.theme.SolaceHairline
-import com.example.ui.theme.SolaceObsidian
-import com.example.ui.theme.SolaceSteel
-import com.example.ui.theme.SolaceWhite
+import com.example.ui.theme.LocalSolacePalette
 
-/**
- * Floating obsidian input dock combining a sleek multi-line text box with voice capture
- * and instant send/interrupt controls.
- */
 @Composable
 fun SolaceInputDock(
     inputText: String,
@@ -68,6 +57,7 @@ fun SolaceInputDock(
     onStopClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalSolacePalette.current
     var isFocused by remember { mutableStateOf(false) }
 
     val isListening = phase == AssistantPhase.LISTENING
@@ -76,19 +66,19 @@ fun SolaceInputDock(
 
     val borderColor by animateColorAsState(
         targetValue = when {
-            isListening -> SolaceCyan
-            isFocused -> SolaceCyan.copy(alpha = 0.72f)
-            else -> SolaceHairline
+            isListening -> palette.accent
+            isFocused -> palette.accent.copy(alpha = 0.72f)
+            else -> palette.hairline
         },
         label = "input_dock_border"
     )
 
     val voiceButtonBg by animateColorAsState(
-        targetValue = if (isListening) SolaceCyan else SolaceGraphite,
+        targetValue = if (isListening) palette.accent else palette.graphite,
         label = "voice_button_bg"
     )
     val voiceIconTint by animateColorAsState(
-        targetValue = if (isListening) SolaceBlack else SolaceCyan,
+        targetValue = if (isListening) palette.background else palette.accent,
         label = "voice_icon_tint"
     )
 
@@ -115,7 +105,7 @@ fun SolaceInputDock(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(28.dp))
-                .background(SolaceObsidian)
+                .background(palette.surface)
                 .border(
                     width = 1.dp,
                     color = borderColor,
@@ -125,7 +115,6 @@ fun SolaceInputDock(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Left: Tactile Voice Capture Trigger (48.dp touch target)
             Box(
                 modifier = Modifier
                     .size(48.dp)
@@ -133,7 +122,7 @@ fun SolaceInputDock(
                     .background(voiceButtonBg)
                     .border(
                         width = 1.dp,
-                        color = if (isListening) SolaceCyan else SolaceHairline,
+                        color = if (isListening) palette.accent else palette.hairline,
                         shape = CircleShape
                     )
                     .semantics { contentDescription = voiceCd }
@@ -154,7 +143,6 @@ fun SolaceInputDock(
                 )
             }
 
-            // Center: Minimalist Multi-Line Text Box
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -175,8 +163,8 @@ fun SolaceInputDock(
                         }
                         onInputChange(newValue)
                     },
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = SolaceWhite),
-                    cursorBrush = SolidColor(SolaceCyan),
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(color = palette.textPrimary),
+                    cursorBrush = SolidColor(palette.accent),
                     maxLines = 4,
                     keyboardOptions = KeyboardOptions(
                         capitalization = KeyboardCapitalization.Sentences,
@@ -199,7 +187,7 @@ fun SolaceInputDock(
                                     else R.string.input_placeholder
                                 ),
                                 style = MaterialTheme.typography.bodyLarge,
-                                color = if (isListening) SolaceCyan.copy(alpha = 0.8f) else SolaceSteel
+                                color = if (isListening) palette.accent.copy(alpha = 0.8f) else palette.textMuted
                             )
                         }
                         innerTextField()
@@ -207,21 +195,20 @@ fun SolaceInputDock(
                 )
             }
 
-            // Right: Dynamic Send / Interrupt Button (48.dp touch target)
             val showStop = isBusy && !canSend
             val sendBg by animateColorAsState(
                 targetValue = when {
-                    showStop -> SolaceDeepCyan
-                    canSend -> SolaceCyan
-                    else -> SolaceGraphite
+                    showStop -> palette.accentDeep
+                    canSend -> palette.accent
+                    else -> palette.graphite
                 },
                 label = "send_button_bg"
             )
             val sendTint by animateColorAsState(
                 targetValue = when {
-                    showStop -> SolaceCyan
-                    canSend -> SolaceBlack
-                    else -> SolaceSteel
+                    showStop -> palette.accent
+                    canSend -> palette.background
+                    else -> palette.textMuted
                 },
                 label = "send_button_tint"
             )
@@ -233,7 +220,7 @@ fun SolaceInputDock(
                     .background(sendBg)
                     .border(
                         width = 1.dp,
-                        color = if (showStop || canSend) SolaceCyan else SolaceHairline,
+                        color = if (showStop || canSend) palette.accent else palette.hairline,
                         shape = CircleShape
                     )
                     .semantics { contentDescription = actionCd }

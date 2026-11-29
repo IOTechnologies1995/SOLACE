@@ -1,13 +1,20 @@
 package com.example.data
 
 import android.util.Log
+import com.example.device.DeviceActionOutcome
 import com.example.model.ConversationStyle
+import com.example.model.ExecutedDeviceAction
 import com.example.model.MessageRole
 import com.example.model.SolaceMessage
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.FunctionCallPart
+import com.google.firebase.ai.type.FunctionDeclaration
+import com.google.firebase.ai.type.FunctionResponsePart
+import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.CancellationException
@@ -15,20 +22,35 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonElement
 
 private const val TAG = "SolaceAiRepository"
 private const val PRIMARY_MODEL = "gemini-3.8-flash"
 private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
 
+sealed interface SolaceStreamEvent {
+    data class TextChunk(val text: String) : SolaceStreamEvent
+    data class ActionExecuted(val action: ExecutedDeviceAction) : SolaceStreamEvent
+}
+
+fun interface SolaceToolExecutor {
+    suspend fun execute(name: String, args: Map<String, JsonElement>): DeviceActionOutcome
+}
+
 interface SolaceAiRepository {
     fun streamReply(
         prompt: String,
         history: List<SolaceMessage>,
-        style: ConversationStyle
-    ): Flow<String>
+        style: ConversationStyle,
+        toolExecutor: SolaceToolExecutor
+    ): Flow<SolaceStreamEvent>
 }
 
 class FirebaseSolaceAiRepository : SolaceAiRepository {
+
+    private val solaceTools: List<Tool> by lazy {
+        listOf(Tool.functionDeclarations(buildToolDeclarations()))
+    }
 
     private val primaryFluidModel: GenerativeModel by lazy {
         createModel(PRIMARY_MODEL, ConversationStyle.FLUID)
@@ -52,9 +74,12 @@ class FirebaseSolaceAiRepository : SolaceAiRepository {
 
     private fun createModel(modelName: String, style: ConversationStyle): GenerativeModel {
         val systemPrompt = buildString {
-            append("You are SOLACE, a poised, futuristic, intelligent AI voice and text assistant. ")
+            append("You are Solace, a warm, poised, futuristic AI companion on Android. ")
+            append("Always spell your name 'Solace' in text (the voice engine handles pronouncing it 'Sole Liss'). ")
             append(style.promptDirective)
-            append(" Write responses that feel effortless when read aloud — smooth rhythm, natural contractions, and clear phrasing.")
+            append(" Write responses that feel genuinely human when spoken aloud — natural contractions, gentle rhythm, and conversational warmth. ")
+            append("You have device-control tools to open apps, set timers or alarms, navigate in Maps, draft SMS or emails, dial numbers, search/play media, create calendar events, open device settings, search the web, and switch Solace's own color theme or Male/Female voice. ")
+            append("When the user asks you to perform a device action or change Solace's theme or voice, call the appropriate tool immediately, then confirm naturally in one or two conversational sentences.")
         }
         return Firebase.ai.generativeModel(
             modelName = modelName,
@@ -62,7 +87,8 @@ class FirebaseSolaceAiRepository : SolaceAiRepository {
                 temperature = 0.75f
                 topP = 0.92f
             },
-            systemInstruction = content { text(systemPrompt) }
+            systemInstruction = content { text(systemPrompt) },
+            tools = solaceTools
         )
     }
 
@@ -81,26 +107,37 @@ class FirebaseSolaceAiRepository : SolaceAiRepository {
     override fun streamReply(
         prompt: String,
         history: List<SolaceMessage>,
-        style: ConversationStyle
-    ): Flow<String> = flow {
+        style: ConversationStyle,
+        toolExecutor: SolaceToolExecutor
+    ): Flow<SolaceStreamEvent> = flow {
         val chatHistory = buildValidChatHistory(history)
 
         withTimeout(60_000L) {
-            var emittedAnyChunk = false
+            var emittedAnyEvent = false
             try {
                 Log.d(TAG, "Streaming via $PRIMARY_MODEL (style=$style, historyTurns=${chatHistory.size})")
-                streamFromModel(primaryModelFor(style), prompt, chatHistory).collect { text ->
-                    emittedAnyChunk = true
-                    emit(text)
+                runChatTurnWithTools(
+                    model = primaryModelFor(style),
+                    prompt = prompt,
+                    chatHistory = chatHistory,
+                    toolExecutor = toolExecutor
+                ).collect { event ->
+                    emittedAnyEvent = true
+                    emit(event)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (!emittedAnyChunk && isHighDemandError(e)) {
+                if (!emittedAnyEvent && isHighDemandError(e)) {
                     Log.w(TAG, "$PRIMARY_MODEL under high demand; falling back to $FALLBACK_MODEL", e)
                     delay(350L)
-                    streamFromModel(fallbackModelFor(style), prompt, chatHistory).collect { text ->
-                        emit(text)
+                    runChatTurnWithTools(
+                        model = fallbackModelFor(style),
+                        prompt = prompt,
+                        chatHistory = chatHistory,
+                        toolExecutor = toolExecutor
+                    ).collect { event ->
+                        emit(event)
                     }
                 } else {
                     throw e
@@ -109,24 +146,171 @@ class FirebaseSolaceAiRepository : SolaceAiRepository {
         }
     }
 
-    private fun streamFromModel(
+    private fun runChatTurnWithTools(
         model: GenerativeModel,
         prompt: String,
-        chatHistory: List<Content>
-    ): Flow<String> = flow {
-        val responseStream = if (chatHistory.isEmpty()) {
-            model.generateContentStream(prompt)
-        } else {
-            model.startChat(history = chatHistory).sendMessageStream(prompt)
-        }
+        chatHistory: List<Content>,
+        toolExecutor: SolaceToolExecutor
+    ): Flow<SolaceStreamEvent> = flow {
+        val chat = model.startChat(history = chatHistory)
+        val pendingCalls = mutableListOf<FunctionCallPart>()
 
-        responseStream.collect { chunk ->
+        chat.sendMessageStream(prompt).collect { chunk ->
             val text = chunk.text
             if (!text.isNullOrEmpty()) {
-                emit(text)
+                emit(SolaceStreamEvent.TextChunk(text))
+            }
+            if (chunk.functionCalls.isNotEmpty()) {
+                pendingCalls.addAll(chunk.functionCalls)
+            }
+        }
+
+        if (pendingCalls.isNotEmpty()) {
+            val responseParts = mutableListOf<FunctionResponsePart>()
+            for (call in pendingCalls) {
+                val outcome = toolExecutor.execute(call.name, call.args)
+                emit(SolaceStreamEvent.ActionExecuted(outcome.executedAction))
+                responseParts.add(
+                    FunctionResponsePart(
+                        name = call.name,
+                        response = outcome.toolJson,
+                        id = call.id
+                    )
+                )
+            }
+
+            val functionReplyContent = content(role = "function") {
+                for (part in responseParts) {
+                    part(part)
+                }
+            }
+
+            chat.sendMessageStream(functionReplyContent).collect { followUpChunk ->
+                val text = followUpChunk.text
+                if (!text.isNullOrEmpty()) {
+                    emit(SolaceStreamEvent.TextChunk(text))
+                }
             }
         }
     }
+
+    private fun buildToolDeclarations(): List<FunctionDeclaration> = listOf(
+        FunctionDeclaration(
+            name = "open_app",
+            description = "Open an installed app on the user's Android device (e.g., YouTube, Spotify, Chrome, Maps, Gmail, Calendar, Camera, Clock, Calculator, Messages, Phone, Photos, Keep, WhatsApp, Instagram, Discord, Slack, Netflix, Settings).",
+            parameters = mapOf(
+                "appName" to Schema.string("The friendly name of the app to launch.")
+            )
+        ),
+        FunctionDeclaration(
+            name = "set_timer",
+            description = "Start a countdown timer in the device's Clock app.",
+            parameters = mapOf(
+                "seconds" to Schema.integer("Total duration of the timer in seconds."),
+                "label" to Schema.string("Optional short label for the timer.")
+            ),
+            optionalParameters = listOf("label")
+        ),
+        FunctionDeclaration(
+            name = "set_alarm",
+            description = "Set an alarm in the device's Clock app.",
+            parameters = mapOf(
+                "hour" to Schema.integer("Hour in 24-hour format (0 to 23)."),
+                "minute" to Schema.integer("Minute (0 to 59)."),
+                "label" to Schema.string("Optional short label for the alarm.")
+            ),
+            optionalParameters = listOf("label")
+        ),
+        FunctionDeclaration(
+            name = "navigate_or_search_maps",
+            description = "Open Google Maps to navigate to a destination or search for a place.",
+            parameters = mapOf(
+                "destination" to Schema.string("Address, business name, or place to search or navigate to."),
+                "navigate" to Schema.boolean("True to start turn-by-turn navigation, false to search on the map.")
+            ),
+            optionalParameters = listOf("navigate")
+        ),
+        FunctionDeclaration(
+            name = "compose_text_message",
+            description = "Open the device's messaging app with a text message prefilled for the user to send.",
+            parameters = mapOf(
+                "recipient" to Schema.string("Phone number or recipient name."),
+                "message" to Schema.string("Text body to prefill in the SMS app.")
+            )
+        ),
+        FunctionDeclaration(
+            name = "dial_phone",
+            description = "Open the Phone dialer with a phone number ready for the user to call.",
+            parameters = mapOf(
+                "phoneNumber" to Schema.string("The phone number to dial.")
+            )
+        ),
+        FunctionDeclaration(
+            name = "compose_email",
+            description = "Open the user's email app with recipient, subject, and body prefilled.",
+            parameters = mapOf(
+                "to" to Schema.string("Recipient email address."),
+                "subject" to Schema.string("Email subject line."),
+                "body" to Schema.string("Email body content.")
+            ),
+            optionalParameters = listOf("to", "subject", "body")
+        ),
+        FunctionDeclaration(
+            name = "play_or_search_media",
+            description = "Search or play music, podcasts, or videos in YouTube, YouTube Music, Spotify, or the default media app.",
+            parameters = mapOf(
+                "query" to Schema.string("Song, artist, playlist, podcast, or video to search or play."),
+                "app" to Schema.string("Optional app name such as YouTube, Spotify, or YouTube Music.")
+            ),
+            optionalParameters = listOf("app")
+        ),
+        FunctionDeclaration(
+            name = "create_calendar_event",
+            description = "Open the Calendar app with a new event prefilled.",
+            parameters = mapOf(
+                "title" to Schema.string("Title of the calendar event."),
+                "description" to Schema.string("Optional notes for the event."),
+                "location" to Schema.string("Optional location of the event.")
+            ),
+            optionalParameters = listOf("description", "location")
+        ),
+        FunctionDeclaration(
+            name = "open_device_settings",
+            description = "Open a specific section of Android Device Settings (wifi, bluetooth, display, sound, battery, location, or general).",
+            parameters = mapOf(
+                "section" to Schema.string("The settings section to open: wifi, bluetooth, display, sound, battery, location, or general.")
+            )
+        ),
+        FunctionDeclaration(
+            name = "web_search_or_open_url",
+            description = "Open a website URL or run a web search in the device's browser.",
+            parameters = mapOf(
+                "queryOrUrl" to Schema.string("A website URL or web search query.")
+            )
+        ),
+        FunctionDeclaration(
+            name = "change_solace_theme",
+            description = "Change Solace's UI color theme.",
+            parameters = mapOf(
+                "theme" to Schema.enumeration(
+                    values = listOf("CYAN", "EMERALD", "AMBER", "CRIMSON", "MONOCHROME"),
+                    description = "The Solace color theme preset to apply."
+                )
+            )
+        ),
+        FunctionDeclaration(
+            name = "change_solace_voice",
+            description = "Switch Solace's spoken voice between female and male personas, or choose a specific voice character (Aoede, Kore, Charon, Fenrir).",
+            parameters = mapOf(
+                "gender" to Schema.enumeration(
+                    values = listOf("FEMALE", "MALE"),
+                    description = "Desired voice gender."
+                ),
+                "voiceName" to Schema.string("Optional specific voice character: Aoede, Kore, Charon, or Fenrir.")
+            ),
+            optionalParameters = listOf("voiceName")
+        )
+    )
 
     private fun isHighDemandError(e: Exception): Boolean {
         val text = buildString {
@@ -143,10 +327,6 @@ class FirebaseSolaceAiRepository : SolaceAiRepository {
             text.contains("too many requests")
     }
 
-    /**
-     * Builds strictly alternating user -> model pairs so Gemini never rejects
-     * history after an interrupted or failed turn.
-     */
     private fun buildValidChatHistory(messages: List<SolaceMessage>): List<Content> {
         val completed = messages.filter { it.text.isNotBlank() && !it.isStreaming }
         val result = mutableListOf<Content>()
@@ -162,7 +342,6 @@ class FirebaseSolaceAiRepository : SolaceAiRepository {
             }
         }
 
-        // Chat history passed to startChat() before sendMessageStream(prompt) must end with "model"
         if (result.isNotEmpty() && !expectUser) {
             result.removeAt(result.lastIndex)
         }

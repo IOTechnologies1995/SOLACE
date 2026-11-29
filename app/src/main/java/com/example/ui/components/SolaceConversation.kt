@@ -29,8 +29,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Launch
+import androidx.compose.material.icons.outlined.Alarm
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.Map
+import androidx.compose.material.icons.outlined.MusicNote
+import androidx.compose.material.icons.outlined.Phone
+import androidx.compose.material.icons.outlined.Public
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -41,26 +50,24 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.model.DeviceActionKind
+import com.example.model.ExecutedDeviceAction
 import com.example.model.MessageRole
 import com.example.model.SolaceMessage
-import com.example.ui.theme.SolaceCyan
-import com.example.ui.theme.SolaceGraphite
-import com.example.ui.theme.SolaceHairline
-import com.example.ui.theme.SolaceObsidian
-import com.example.ui.theme.SolaceSilver
-import com.example.ui.theme.SolaceSteel
-import com.example.ui.theme.SolaceWhite
+import com.example.ui.theme.LocalSolacePalette
 
 private val STARTER_PROMPTS = listOf(
-    "Explain quantum tunneling simply",
-    "Help me plan a calm evening",
-    "Brainstorm a futuristic app idea",
-    "Guide me through a 1-minute reset"
+    "Set a 5 minute timer",
+    "Open YouTube and search lo-fi",
+    "Switch to a male voice",
+    "Change theme to Emerald"
 )
 
 @Composable
@@ -69,11 +76,12 @@ fun SolaceConversationFeed(
     onPromptChipClick: (String) -> Unit,
     onReplayClick: (String) -> Unit,
     onCopyClick: (String) -> Unit,
+    onRelaunchAction: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
 
-    LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length) {
+    LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length, messages.lastOrNull()?.actions?.size) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.lastIndex)
         }
@@ -107,7 +115,8 @@ fun SolaceConversationFeed(
                         AssistantMessageRow(
                             message = message,
                             onReplayClick = { onReplayClick(message.text) },
-                            onCopyClick = { onCopyClick(message.text) }
+                            onCopyClick = { onCopyClick(message.text) },
+                            onRelaunchAction = onRelaunchAction
                         )
                     }
                 }
@@ -122,6 +131,7 @@ private fun SolaceEmptyState(
     onPromptChipClick: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalSolacePalette.current
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -133,16 +143,16 @@ private fun SolaceEmptyState(
         Text(
             text = stringResource(R.string.empty_headline),
             style = MaterialTheme.typography.headlineSmall,
-            color = SolaceWhite,
+            color = palette.textPrimary,
             textAlign = TextAlign.Center
         )
         Spacer(modifier = Modifier.height(8.dp))
         Text(
             text = stringResource(R.string.empty_subhead),
             style = MaterialTheme.typography.bodyMedium,
-            color = SolaceSilver,
+            color = palette.textSecondary,
             textAlign = TextAlign.Center,
-            modifier = Modifier.widthIn(max = 320.dp)
+            modifier = Modifier.widthIn(max = 330.dp)
         )
         Spacer(modifier = Modifier.height(20.dp))
         FlowRow(
@@ -153,8 +163,8 @@ private fun SolaceEmptyState(
             STARTER_PROMPTS.forEachIndexed { index, prompt ->
                 Surface(
                     shape = RoundedCornerShape(20.dp),
-                    color = SolaceObsidian,
-                    border = BorderStroke(1.dp, SolaceHairline),
+                    color = palette.surface,
+                    border = BorderStroke(1.dp, palette.hairline),
                     modifier = Modifier
                         .clip(RoundedCornerShape(20.dp))
                         .clickable { onPromptChipClick(prompt) }
@@ -163,7 +173,7 @@ private fun SolaceEmptyState(
                     Text(
                         text = prompt,
                         style = MaterialTheme.typography.bodySmall,
-                        color = SolaceSilver,
+                        color = palette.textSecondary,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                     )
                 }
@@ -174,6 +184,7 @@ private fun SolaceEmptyState(
 
 @Composable
 private fun UserMessageRow(message: SolaceMessage) {
+    val palette = LocalSolacePalette.current
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.End
@@ -181,17 +192,17 @@ private fun UserMessageRow(message: SolaceMessage) {
         Text(
             text = stringResource(R.string.role_user),
             style = MaterialTheme.typography.labelSmall,
-            color = SolaceSteel,
+            color = palette.textMuted,
             modifier = Modifier.padding(end = 4.dp, bottom = 4.dp)
         )
         Box(
             modifier = Modifier
                 .widthIn(max = 310.dp)
                 .clip(RoundedCornerShape(18.dp, 4.dp, 18.dp, 18.dp))
-                .background(SolaceGraphite)
+                .background(palette.graphite)
                 .border(
                     width = 1.dp,
-                    color = SolaceHairline,
+                    color = palette.hairline,
                     shape = RoundedCornerShape(18.dp, 4.dp, 18.dp, 18.dp)
                 )
                 .padding(horizontal = 16.dp, vertical = 12.dp)
@@ -199,7 +210,7 @@ private fun UserMessageRow(message: SolaceMessage) {
             Text(
                 text = message.text,
                 style = MaterialTheme.typography.bodyLarge,
-                color = SolaceWhite
+                color = palette.textPrimary
             )
         }
     }
@@ -209,8 +220,10 @@ private fun UserMessageRow(message: SolaceMessage) {
 private fun AssistantMessageRow(
     message: SolaceMessage,
     onReplayClick: () -> Unit,
-    onCopyClick: () -> Unit
+    onCopyClick: () -> Unit,
+    onRelaunchAction: (String) -> Unit
 ) {
+    val palette = LocalSolacePalette.current
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.Start
@@ -223,22 +236,38 @@ private fun AssistantMessageRow(
             Text(
                 text = stringResource(R.string.role_solace),
                 style = MaterialTheme.typography.labelMedium,
-                color = SolaceCyan
+                color = palette.accent
             )
+        }
+
+        // Executed Device / Core Action Cards
+        if (message.actions.isNotEmpty()) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp)
+            ) {
+                message.actions.forEach { action ->
+                    DeviceActionCard(
+                        action = action,
+                        onRelaunch = { onRelaunchAction(action.id) }
+                    )
+                }
+            }
         }
 
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.Top
         ) {
-            // Precision cyan vertical filament instead of bulky chat bubble
             Box(
                 modifier = Modifier
                     .padding(top = 4.dp)
                     .width(2.dp)
                     .height(if (message.text.length > 140) 56.dp else 32.dp)
                     .clip(RoundedCornerShape(2.dp))
-                    .background(SolaceCyan.copy(alpha = if (message.isStreaming) 0.95f else 0.55f))
+                    .background(palette.accent.copy(alpha = if (message.isStreaming) 0.95f else 0.55f))
             )
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -253,7 +282,7 @@ private fun AssistantMessageRow(
                 Text(
                     text = displayText,
                     style = MaterialTheme.typography.bodyLarge,
-                    color = SolaceWhite
+                    color = palette.textPrimary
                 )
 
                 if (!message.isStreaming && message.text.isNotBlank()) {
@@ -271,7 +300,7 @@ private fun AssistantMessageRow(
                             Icon(
                                 imageVector = Icons.Outlined.GraphicEq,
                                 contentDescription = stringResource(R.string.cd_replay_message),
-                                tint = SolaceCyan.copy(alpha = 0.85f),
+                                tint = palette.accent.copy(alpha = 0.85f),
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -284,7 +313,7 @@ private fun AssistantMessageRow(
                             Icon(
                                 imageVector = Icons.Outlined.ContentCopy,
                                 contentDescription = stringResource(R.string.cd_copy_message),
-                                tint = SolaceSteel,
+                                tint = palette.textMuted,
                                 modifier = Modifier.size(16.dp)
                             )
                         }
@@ -293,4 +322,95 @@ private fun AssistantMessageRow(
             }
         }
     }
+}
+
+@Composable
+private fun DeviceActionCard(
+    action: ExecutedDeviceAction,
+    onRelaunch: () -> Unit
+) {
+    val palette = LocalSolacePalette.current
+    val borderColor = if (action.succeeded) {
+        palette.accent.copy(alpha = 0.42f)
+    } else {
+        palette.error.copy(alpha = 0.45f)
+    }
+    val iconTint = if (action.succeeded) palette.accent else palette.error
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = if (action.succeeded) palette.accentDeep.copy(alpha = 0.42f) else palette.errorContainer,
+        border = BorderStroke(1.dp, borderColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("device_action_card_${action.id}")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = iconForActionKind(action.kind),
+                contentDescription = null,
+                tint = iconTint,
+                modifier = Modifier.size(18.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = action.title,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = palette.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = action.subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (action.canRelaunch && action.succeeded) {
+                Surface(
+                    onClick = onRelaunch,
+                    shape = RoundedCornerShape(10.dp),
+                    color = palette.surface,
+                    border = BorderStroke(1.dp, palette.accent.copy(alpha = 0.45f)),
+                    modifier = Modifier.height(36.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.action_launch_again),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.accent
+                        )
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.Launch,
+                            contentDescription = stringResource(R.string.cd_relaunch_action),
+                            tint = palette.accent,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun iconForActionKind(kind: DeviceActionKind): ImageVector = when (kind) {
+    DeviceActionKind.APP_LAUNCH -> Icons.AutoMirrored.Outlined.Launch
+    DeviceActionKind.TIMER_ALARM -> Icons.Outlined.Alarm
+    DeviceActionKind.NAVIGATION -> Icons.Outlined.Map
+    DeviceActionKind.COMMUNICATION -> Icons.Outlined.Phone
+    DeviceActionKind.MEDIA -> Icons.Outlined.MusicNote
+    DeviceActionKind.CALENDAR -> Icons.Outlined.CalendarMonth
+    DeviceActionKind.SETTINGS -> Icons.Outlined.Settings
+    DeviceActionKind.WEB -> Icons.Outlined.Public
+    DeviceActionKind.SOLACE_CORE -> Icons.Outlined.AutoAwesome
 }

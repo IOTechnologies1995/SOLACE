@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -28,7 +27,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -68,17 +66,7 @@ import com.example.ui.components.SolaceConversationFeed
 import com.example.ui.components.SolaceDotMatrix
 import com.example.ui.components.SolaceInputDock
 import com.example.ui.components.SolaceSettingsSheet
-import com.example.ui.theme.SolaceBlack
-import com.example.ui.theme.SolaceCyan
-import com.example.ui.theme.SolaceDeepCyan
-import com.example.ui.theme.SolaceDimGrey
-import com.example.ui.theme.SolaceError
-import com.example.ui.theme.SolaceErrorContainer
-import com.example.ui.theme.SolaceHairline
-import com.example.ui.theme.SolaceIceCyan
-import com.example.ui.theme.SolaceObsidian
-import com.example.ui.theme.SolaceSilver
-import com.example.ui.theme.SolaceWhite
+import com.example.ui.theme.LocalSolacePalette
 import kotlinx.coroutines.launch
 
 @Composable
@@ -86,6 +74,7 @@ fun SolaceScreen(
     viewModel: SolaceViewModel
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val palette = LocalSolacePalette.current
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
@@ -143,20 +132,22 @@ fun SolaceScreen(
     val liveCaption = when (state.phase) {
         AssistantPhase.LISTENING -> state.partialTranscript.ifBlank { "LISTENING · SPEAK NATURALLY" }
         AssistantPhase.THINKING -> "SYNTHESIZING RESPONSE…"
-        AssistantPhase.SPEAKING -> state.activeSpokenPhrase.ifBlank { "SPEAKING · FLUID VOICE ACTIVE" }
-        AssistantPhase.IDLE -> "TAP MATRIX TO SPEAK · OR TYPE BELOW"
+        AssistantPhase.SPEAKING -> state.activeSpokenPhrase.ifBlank {
+            "SPEAKING · ${state.settings.voiceProfile.displayName.uppercase()}"
+        }
+        AssistantPhase.IDLE -> "TAP MATRIX TO SPEAK · ${state.settings.voiceProfile.displayName.uppercase()} VOICE"
     }
 
     Scaffold(
-        containerColor = SolaceBlack,
+        containerColor = palette.background,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = {
             SnackbarHost(hostState = snackbarHostState) { data ->
                 Snackbar(
                     snackbarData = data,
-                    containerColor = SolaceObsidian,
-                    contentColor = SolaceWhite,
-                    actionColor = SolaceCyan,
+                    containerColor = palette.surface,
+                    contentColor = palette.textPrimary,
+                    actionColor = palette.accent,
                     shape = RoundedCornerShape(14.dp)
                 )
             }
@@ -165,13 +156,14 @@ fun SolaceScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(SolaceBlack)
+                .background(palette.background)
                 .padding(innerPadding)
                 .statusBarsPadding()
         ) {
             SolaceTopBar(
                 phase = state.phase,
                 autoSpeak = state.settings.autoSpeak,
+                voiceSummary = "${state.settings.voiceProfile.gender.label.uppercase()} · ${state.settings.voiceProfile.displayName.uppercase()}",
                 hasMessages = state.messages.isNotEmpty(),
                 onToggleAutoSpeak = viewModel::toggleAutoSpeak,
                 onClearSession = viewModel::clearConversation,
@@ -186,8 +178,8 @@ fun SolaceScreen(
             ) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = SolaceErrorContainer,
-                    border = BorderStroke(1.dp, SolaceError.copy(alpha = 0.5f)),
+                    color = palette.errorContainer,
+                    border = BorderStroke(1.dp, palette.error.copy(alpha = 0.5f)),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 6.dp)
@@ -201,7 +193,7 @@ fun SolaceScreen(
                         Text(
                             text = state.errorMessage.orEmpty(),
                             style = MaterialTheme.typography.bodySmall,
-                            color = SolaceError,
+                            color = palette.error,
                             modifier = Modifier.weight(1f)
                         )
                         TextButton(
@@ -211,7 +203,7 @@ fun SolaceScreen(
                             Text(
                                 text = "Retry",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = SolaceCyan
+                                color = palette.accent
                             )
                         }
                         IconButton(
@@ -221,7 +213,7 @@ fun SolaceScreen(
                             Icon(
                                 imageVector = Icons.Outlined.Close,
                                 contentDescription = stringResource(R.string.cd_dismiss_notice),
-                                tint = SolaceError,
+                                tint = palette.error,
                                 modifier = Modifier.size(16.dp)
                             )
                         }
@@ -270,6 +262,7 @@ fun SolaceScreen(
                                 onPromptChipClick = viewModel::sendPrompt,
                                 onReplayClick = viewModel::replayMessage,
                                 onCopyClick = onCopyMessage,
+                                onRelaunchAction = viewModel::relaunchDeviceAction,
                                 modifier = Modifier.weight(1f)
                             )
                             SolaceInputDock(
@@ -309,6 +302,7 @@ fun SolaceScreen(
                             onPromptChipClick = viewModel::sendPrompt,
                             onReplayClick = viewModel::replayMessage,
                             onCopyClick = onCopyMessage,
+                            onRelaunchAction = viewModel::relaunchDeviceAction,
                             modifier = Modifier.weight(1f)
                         )
 
@@ -331,6 +325,10 @@ fun SolaceScreen(
                 settings = state.settings,
                 onDismiss = viewModel::closeSettings,
                 onToggleAutoSpeak = viewModel::toggleAutoSpeak,
+                onVoiceGenderChange = viewModel::setVoiceGender,
+                onVoiceProfileChange = viewModel::setVoiceProfile,
+                onVoiceEngineChange = viewModel::setVoiceEngineMode,
+                onThemePresetChange = viewModel::setThemePreset,
                 onSpeechRateChange = viewModel::setSpeechRate,
                 onSpeechPitchChange = viewModel::setSpeechPitch,
                 onMatrixDensityChange = viewModel::setMatrixDensity,
@@ -345,11 +343,13 @@ fun SolaceScreen(
 private fun SolaceTopBar(
     phase: AssistantPhase,
     autoSpeak: Boolean,
+    voiceSummary: String,
     hasMessages: Boolean,
     onToggleAutoSpeak: () -> Unit,
     onClearSession: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
+    val palette = LocalSolacePalette.current
     val phaseLabel = when (phase) {
         AssistantPhase.IDLE -> stringResource(R.string.status_idle)
         AssistantPhase.LISTENING -> stringResource(R.string.status_listening)
@@ -358,9 +358,9 @@ private fun SolaceTopBar(
     }
 
     val indicatorColor = when (phase) {
-        AssistantPhase.SPEAKING, AssistantPhase.LISTENING -> SolaceCyan
-        AssistantPhase.THINKING -> SolaceIceCyan
-        AssistantPhase.IDLE -> SolaceDimGrey
+        AssistantPhase.SPEAKING, AssistantPhase.LISTENING -> palette.accent
+        AssistantPhase.THINKING -> palette.accentSoft
+        AssistantPhase.IDLE -> palette.dimGrey
     }
 
     Row(
@@ -384,14 +384,14 @@ private fun SolaceTopBar(
                 Text(
                     text = stringResource(R.string.solace_brand_display),
                     style = MaterialTheme.typography.titleMedium.copy(letterSpacing = 5.sp),
-                    color = SolaceWhite,
+                    color = palette.textPrimary,
                     modifier = Modifier.testTag("solace_title")
                 )
             }
             Text(
-                text = phaseLabel,
+                text = if (phase == AssistantPhase.IDLE) "$phaseLabel · $voiceSummary" else phaseLabel,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (phase == AssistantPhase.IDLE) SolaceSilver else SolaceCyan,
+                color = if (phase == AssistantPhase.IDLE) palette.textSecondary else palette.accent,
                 modifier = Modifier
                     .padding(start = 16.dp, top = 2.dp)
                     .testTag("solace_phase_label")
@@ -412,7 +412,7 @@ private fun SolaceTopBar(
                         Icons.AutoMirrored.Outlined.VolumeOff
                     },
                     contentDescription = stringResource(R.string.cd_toggle_speech),
-                    tint = if (autoSpeak) SolaceCyan else SolaceSilver,
+                    tint = if (autoSpeak) palette.accent else palette.textSecondary,
                     modifier = Modifier.size(21.dp)
                 )
             }
@@ -427,7 +427,7 @@ private fun SolaceTopBar(
                     Icon(
                         imageVector = Icons.Outlined.Refresh,
                         contentDescription = stringResource(R.string.cd_clear_session),
-                        tint = SolaceSilver,
+                        tint = palette.textSecondary,
                         modifier = Modifier.size(20.dp)
                     )
                 }
@@ -442,7 +442,7 @@ private fun SolaceTopBar(
                 Icon(
                     imageVector = Icons.Outlined.Tune,
                     contentDescription = stringResource(R.string.cd_open_settings),
-                    tint = SolaceWhite,
+                    tint = palette.textPrimary,
                     modifier = Modifier.size(21.dp)
                 )
             }

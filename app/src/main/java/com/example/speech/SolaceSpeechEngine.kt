@@ -2,6 +2,9 @@ package com.example.speech
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -10,10 +13,17 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.util.Log
+import com.example.model.VoiceEngineMode
+import com.example.model.VoiceGender
+import com.example.model.VoiceProfile
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,21 +31,25 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.random.Random
 
 private const val TAG = "SolaceSpeechEngine"
 
 /**
- * Coordinates fluid sentence-by-sentence Android TextToSpeech output and real-time
- * SpeechRecognizer voice capture, publishing smooth acoustic energy values for the
- * Solace dot-matrix visualizer. Includes graceful visual cadence fallback when
- * device/emulator TTS engines are unavailable.
+ * Coordinates natural human voice playback (Gemini Neural TTS via AudioTrack with true PCM
+ * RMS waveform metering, plus automatic Male/Female On-Device Android TTS fallback) and
+ * real-time SpeechRecognizer voice capture.
+ *
+ * Includes the phonetic fix so "Solace" is always spoken as "Sole-liss".
  */
 class SolaceSpeechEngine(
-    private val context: Context
+    private val context: Context,
+    private val neuralTtsClient: GeminiNeuralTtsClient = GeminiNeuralTtsClient()
 ) : TextToSpeech.OnInitListener {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -43,17 +57,35 @@ class SolaceSpeechEngine(
     private var tts: TextToSpeech? = null
     private var isTtsReady = false
     private var ttsUnavailable = false
-    private var speechRate = 1.02f
-    private var speechPitch = 0.98f
+
+    private var voiceProfile: VoiceProfile = VoiceProfile.AOEDE
+    private var voiceEngineMode: VoiceEngineMode = VoiceEngineMode.NEURAL_AI
+    private var speechRate = 1.00f
+    private var speechPitch = 1.00f
+    private var hasDistinctGenderOnDeviceVoice = false
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var onFinalTranscript: ((String) -> Unit)? = null
     private var onListeningError: ((String) -> Unit)? = null
     private var listeningWatchdogJob: Job? = null
 
+    // Pipelined neural speech queue
+    private data class NeuralSpeechItem(
+        val displayPhrase: String,
+        val phoneticText: String,
+        val profile: VoiceProfile,
+        val audioDeferred: Deferred<SynthesizedAudio?>
+    )
+
+    private val neuralQueue = ArrayDeque<NeuralSpeechItem>()
+    private var neuralConsumerJob: Job? = null
+    @Volatile
+    private var activeAudioTrack: AudioTrack? = null
+
+    // On-device Android TTS + fallback cadence state
     private var speakingPulseJob: Job? = null
     private var fallbackCadenceJob: Job? = null
-    private val pendingUtterances = ArrayDeque<Pair<String, String>>()
+    private val pendingOnDeviceUtterances = ArrayDeque<Pair<String, String>>() // display to phonetic
     private val fallbackQueue = ArrayDeque<String>()
     private var activeUtteranceCount = 0
     private var ttsActuallyStartedCurrentUtterance = false
@@ -100,15 +132,13 @@ class SolaceSpeechEngine(
             if (langResult == TextToSpeech.LANG_MISSING_DATA ||
                 langResult == TextToSpeech.LANG_NOT_SUPPORTED
             ) {
-                Log.w(TAG, "TTS US English voice data missing/unsupported (code=$langResult); enabling visual cadence fallback.")
+                Log.w(TAG, "TTS US English voice data missing (code=$langResult); visual fallback armed.")
                 ttsUnavailable = true
-                drainPendingToVisualCadence()
+                drainPendingOnDeviceToVisualCadence()
                 return
             }
 
-            selectMostNaturalVoice(engine)
-            engine.setSpeechRate(speechRate)
-            engine.setPitch(speechPitch)
+            applyOnDeviceVoiceSettings(engine)
             engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {
                     scope.launch {
@@ -134,7 +164,7 @@ class SolaceSpeechEngine(
                 override fun onDone(utteranceId: String?) {
                     scope.launch {
                         activeUtteranceCount = (activeUtteranceCount - 1).coerceAtLeast(0)
-                        if (activeUtteranceCount == 0 && fallbackQueue.isEmpty()) {
+                        if (activeUtteranceCount == 0 && fallbackQueue.isEmpty() && neuralQueue.isEmpty()) {
                             finishSpeakingState()
                         }
                     }
@@ -144,7 +174,7 @@ class SolaceSpeechEngine(
                 override fun onError(utteranceId: String?) {
                     scope.launch {
                         activeUtteranceCount = (activeUtteranceCount - 1).coerceAtLeast(0)
-                        if (activeUtteranceCount == 0 && fallbackQueue.isEmpty()) {
+                        if (activeUtteranceCount == 0 && fallbackQueue.isEmpty() && neuralQueue.isEmpty()) {
                             finishSpeakingState()
                         }
                     }
@@ -152,9 +182,9 @@ class SolaceSpeechEngine(
 
                 override fun onError(utteranceId: String?, errorCode: Int) {
                     scope.launch {
-                        Log.w(TAG, "TTS error code=$errorCode for utterance=$utteranceId")
+                        Log.w(TAG, "On-device TTS error code=$errorCode for utterance=$utteranceId")
                         activeUtteranceCount = (activeUtteranceCount - 1).coerceAtLeast(0)
-                        if (activeUtteranceCount == 0 && fallbackQueue.isEmpty()) {
+                        if (activeUtteranceCount == 0 && fallbackQueue.isEmpty() && neuralQueue.isEmpty()) {
                             finishSpeakingState()
                         }
                     }
@@ -162,80 +192,312 @@ class SolaceSpeechEngine(
             })
             isTtsReady = true
             ttsUnavailable = false
-            flushPendingUtterances()
+            flushPendingOnDeviceUtterances()
         } else {
-            Log.w(TAG, "TextToSpeech init failed (status=$status); enabling visual cadence fallback.")
+            Log.w(TAG, "TextToSpeech init failed (status=$status); visual cadence fallback armed.")
             ttsUnavailable = true
-            drainPendingToVisualCadence()
+            drainPendingOnDeviceToVisualCadence()
         }
     }
 
-    private fun selectMostNaturalVoice(engine: TextToSpeech) {
+    fun updateVoiceConfiguration(
+        profile: VoiceProfile,
+        engineMode: VoiceEngineMode,
+        rate: Float,
+        pitch: Float
+    ) {
+        val profileChanged = voiceProfile != profile
+        voiceProfile = profile
+        voiceEngineMode = engineMode
+        speechRate = rate.coerceIn(0.75f, 1.35f)
+        speechPitch = pitch.coerceIn(0.80f, 1.20f)
+        val engine = tts
+        if (isTtsReady && engine != null) {
+            if (profileChanged) {
+                selectOnDeviceVoiceForGender(engine, profile.gender)
+            }
+            applyEffectiveOnDeviceTuning(engine)
+        }
+    }
+
+    private fun applyOnDeviceVoiceSettings(engine: TextToSpeech) {
+        selectOnDeviceVoiceForGender(engine, voiceProfile.gender)
+        applyEffectiveOnDeviceTuning(engine)
+    }
+
+    private fun applyEffectiveOnDeviceTuning(engine: TextToSpeech) {
+        engine.setSpeechRate(speechRate)
+        // If device lacks a dedicated male/female TTS voice pack, bias pitch subtly so gender is still distinct
+        val effectivePitch = if (hasDistinctGenderOnDeviceVoice) {
+            speechPitch
+        } else {
+            (speechPitch * voiceProfile.fallbackPitch).coerceIn(0.72f, 1.28f)
+        }
+        engine.setPitch(effectivePitch)
+    }
+
+    private fun selectOnDeviceVoiceForGender(engine: TextToSpeech, gender: VoiceGender) {
         try {
             val voices = engine.voices ?: return
             val englishVoices = voices.filter { voice ->
                 voice.locale.language.equals("en", ignoreCase = true) &&
                     !voice.isNetworkConnectionRequired
             }
-            val bestVoice = englishVoices
+            if (englishVoices.isEmpty()) return
+
+            val genderMatched = englishVoices.filter { matchesGenderHint(it, gender) }
+            hasDistinctGenderOnDeviceVoice = genderMatched.isNotEmpty()
+            val pool = genderMatched.ifEmpty { englishVoices }
+
+            val bestVoice = pool
                 .sortedWith(
                     compareByDescending<Voice> { it.quality }
                         .thenByDescending { it.locale == Locale.US }
                         .thenByDescending {
-                            val lower = it.name.lowercase()
-                            lower.contains("neural") || lower.contains("local") || lower.contains("sfg")
+                            val lower = it.name.lowercase(Locale.US)
+                            lower.contains("neural") || lower.contains("local")
                         }
                         .thenBy { it.latency }
                 )
                 .firstOrNull()
+
             if (bestVoice != null) {
                 engine.voice = bestVoice
-                Log.d(TAG, "Selected TTS voice: ${bestVoice.name} (quality=${bestVoice.quality})")
+                Log.d(
+                    TAG,
+                    "Selected on-device TTS voice for ${gender.label}: ${bestVoice.name} (matched=$hasDistinctGenderOnDeviceVoice)"
+                )
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Unable to query enhanced TTS voices", e)
+            Log.w(TAG, "Unable to query enhanced on-device TTS voices", e)
         }
     }
 
-    fun updateVoiceTuning(rate: Float, pitch: Float) {
-        speechRate = rate.coerceIn(0.7f, 1.4f)
-        speechPitch = pitch.coerceIn(0.75f, 1.25f)
-        tts?.setSpeechRate(speechRate)
-        tts?.setPitch(speechPitch)
+    private fun matchesGenderHint(voice: Voice, gender: VoiceGender): Boolean {
+        val name = voice.name.lowercase(Locale.US)
+        val features = voice.features?.joinToString(" ")?.lowercase(Locale.US).orEmpty()
+        val combined = "$name $features"
+
+        // Known Google Android TTS US/GB/AU voice identifiers
+        val femaleTokens = listOf(
+            "female", "woman", "sfg", "tpf", "tpc", "iob", "rjs", "gba", "gbb", "gbc", "fis", "lnh"
+        )
+        val maleTokens = listOf(
+            "male", "man", "tpd", "iom", "iol", "gbd", "gbg", "aud", "auf", "stm"
+        )
+
+        return when (gender) {
+            VoiceGender.FEMALE ->
+                femaleTokens.any { combined.contains(it) } && !combined.contains(" male")
+            VoiceGender.MALE ->
+                maleTokens.any { token ->
+                    if (token == "male") {
+                        combined.contains("male") && !combined.contains("female")
+                    } else {
+                        combined.contains(token)
+                    }
+                }
+        }
     }
 
     /**
-     * Queues a single natural clause or sentence for fluid playback while streaming.
+     * Queues a natural phrase or paragraph for fluid spoken playback.
+     * Uses Gemini Neural TTS (studio human voice) when enabled, prefetching in parallel
+     * and falling back smoothly to Male/Female Android TTS if unavailable.
      */
     fun speakQueued(rawText: String, flushExisting: Boolean = false) {
-        val clean = sanitizeForSpeech(rawText)
-        if (clean.isBlank()) return
+        val cleanDisplay = cleanDisplayText(rawText)
+        if (cleanDisplay.isBlank()) return
+        val phonetic = applyPronunciationFixes(cleanDisplay)
 
         if (flushExisting) {
             stopSpeaking()
         }
 
-        _activeSpokenPhrase.value = clean
+        if (voiceEngineMode == VoiceEngineMode.NEURAL_AI) {
+            enqueueNeuralSpeech(cleanDisplay, phonetic)
+        } else {
+            speakOnDevice(cleanDisplay, phonetic, flushExisting = false)
+        }
+    }
+
+    private fun enqueueNeuralSpeech(displayPhrase: String, phoneticText: String) {
+        val selectedProfile = voiceProfile
+        // Kick off neural audio generation immediately so chunks pipeline seamlessly
+        val deferred = scope.async(Dispatchers.IO) {
+            neuralTtsClient.synthesize(phoneticText, selectedProfile)
+        }
+        neuralQueue.addLast(
+            NeuralSpeechItem(
+                displayPhrase = displayPhrase,
+                phoneticText = phoneticText,
+                profile = selectedProfile,
+                audioDeferred = deferred
+            )
+        )
+        ensureNeuralConsumerRunning()
+    }
+
+    private fun ensureNeuralConsumerRunning() {
+        if (neuralConsumerJob?.isActive == true) return
+        neuralConsumerJob = scope.launch {
+            try {
+                while (isActive && neuralQueue.isNotEmpty()) {
+                    val item = neuralQueue.removeFirst()
+                    val audio = try {
+                        item.audioDeferred.await()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Neural TTS item failed; falling back to on-device voice", e)
+                        null
+                    }
+
+                    if (!isActive) break
+
+                    if (audio != null && audio.pcmBytes.isNotEmpty()) {
+                        _activeSpokenPhrase.value = item.displayPhrase
+                        _isSpeaking.value = true
+                        playPcmWithLiveMetering(audio)
+                    } else {
+                        // Seamless fallback to Male/Female on-device TTS so SOLACE always speaks
+                        speakOnDeviceAndAwait(item.displayPhrase, item.phoneticText)
+                    }
+                }
+            } finally {
+                if (activeUtteranceCount == 0 && fallbackQueue.isEmpty() && neuralQueue.isEmpty()) {
+                    finishSpeakingState()
+                }
+            }
+        }
+    }
+
+    private suspend fun playPcmWithLiveMetering(audio: SynthesizedAudio) = withContext(Dispatchers.IO) {
+        val channelMask = if (audio.channels == 2) {
+            AudioFormat.CHANNEL_OUT_STEREO
+        } else {
+            AudioFormat.CHANNEL_OUT_MONO
+        }
+        val minBuf = AudioTrack.getMinBufferSize(
+            audio.sampleRate,
+            channelMask,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(4096)
+
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(audio.sampleRate)
+                    .setChannelMask(channelMask)
+                    .build()
+            )
+            .setBufferSizeInBytes(minBuf * 2)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+
+        activeAudioTrack = track
+        try {
+            track.play()
+            // Write ~40ms frames so live dot-matrix RMS stays responsive and stop() is instant
+            val bytesPerSample = 2 * audio.channels
+            val frameBytes = ((audio.sampleRate * 40 / 1000) * bytesPerSample)
+                .coerceAtLeast(bytesPerSample * 160)
+                .let { it - (it % bytesPerSample) }
+
+            var offset = 0
+            val total = audio.pcmBytes.size
+            while (isActive && offset < total) {
+                val count = minOf(frameBytes, total - offset)
+                val rmsEnergy = computePcm16RmsEnergy(audio.pcmBytes, offset, count)
+                val prev = _voiceEnergy.value
+                _voiceEnergy.value = prev + (rmsEnergy - prev) * 0.52f
+
+                val written = track.write(audio.pcmBytes, offset, count)
+                if (written <= 0) break
+                offset += written
+            }
+            // Allow final hardware audio buffer to drain smoothly
+            if (isActive) {
+                delay(120L)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "AudioTrack playback failed", e)
+        } finally {
+            try {
+                track.pause()
+                track.flush()
+                track.stop()
+                track.release()
+            } catch (_: Exception) {
+            }
+            if (activeAudioTrack === track) {
+                activeAudioTrack = null
+            }
+        }
+    }
+
+    private fun computePcm16RmsEnergy(bytes: ByteArray, offset: Int, length: Int): Float {
+        var sumSquares = 0.0
+        var sampleCount = 0
+        var i = offset
+        val end = (offset + length - 1).coerceAtMost(bytes.size - 1)
+        while (i < end) {
+            val low = bytes[i].toInt() and 0xFF
+            val high = bytes[i + 1].toInt()
+            val sample = (high shl 8) or low
+            val norm = sample / 32768.0
+            sumSquares += norm * norm
+            sampleCount++
+            i += 2
+        }
+        if (sampleCount == 0) return 0.15f
+        val rms = sqrt(sumSquares / sampleCount).toFloat()
+        // Human speech typically has RMS ~0.04..0.28 -> lift smoothly into 0.16..1.0 for expressive dots
+        return (rms * 3.8f).coerceIn(0.16f, 1.0f)
+    }
+
+    private suspend fun speakOnDeviceAndAwait(displayPhrase: String, phoneticText: String) {
+        val doneSignal = CompletableDeferred<Unit>()
+        speakOnDevice(displayPhrase, phoneticText, flushExisting = false)
+        // Wait roughly for on-device speech completion before moving to next queued neural chunk
+        val waitMs = estimateSpeechDurationMs(displayPhrase)
+        scope.launch {
+            delay(waitMs)
+            doneSignal.complete(Unit)
+        }
+        doneSignal.await()
+    }
+
+    private fun speakOnDevice(displayPhrase: String, phoneticText: String, flushExisting: Boolean) {
+        _activeSpokenPhrase.value = displayPhrase
 
         if (ttsUnavailable) {
-            enqueueVisualCadence(clean)
+            enqueueVisualCadence(displayPhrase)
             return
         }
 
-        val id = UUID.randomUUID().toString()
         if (!isTtsReady) {
-            pendingUtterances.addLast(id to clean)
-            // If TTS takes longer than 1.2s to initialize on an emulator, animate visually so dots still respond
+            pendingOnDeviceUtterances.addLast(displayPhrase to phoneticText)
             scope.launch {
                 delay(1200L)
-                if (!isTtsReady && pendingUtterances.isNotEmpty()) {
+                if (!isTtsReady && pendingOnDeviceUtterances.isNotEmpty()) {
                     ttsUnavailable = true
-                    drainPendingToVisualCadence()
+                    drainPendingOnDeviceToVisualCadence()
                 }
             }
             return
         }
 
+        val id = UUID.randomUUID().toString()
         activeUtteranceCount++
         ttsActuallyStartedCurrentUtterance = false
         _isSpeaking.value = true
@@ -245,18 +507,17 @@ class SolaceSpeechEngine(
         val params = Bundle().apply {
             putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
         }
-        val result = tts?.speak(clean, mode, params, id) ?: TextToSpeech.ERROR
+        val result = tts?.speak(phoneticText, mode, params, id) ?: TextToSpeech.ERROR
         if (result == TextToSpeech.ERROR) {
             activeUtteranceCount = (activeUtteranceCount - 1).coerceAtLeast(0)
-            enqueueVisualCadence(clean)
+            enqueueVisualCadence(displayPhrase)
         } else {
-            // Watchdog in case an emulator TTS engine accepts speak() but never fires onDone
-            val estimatedMs = estimateSpeechDurationMs(clean)
+            val estimatedMs = estimateSpeechDurationMs(displayPhrase)
             scope.launch {
                 delay(estimatedMs + 3500L)
                 if (!ttsActuallyStartedCurrentUtterance && activeUtteranceCount > 0) {
                     activeUtteranceCount = (activeUtteranceCount - 1).coerceAtLeast(0)
-                    if (activeUtteranceCount == 0 && fallbackQueue.isEmpty()) {
+                    if (activeUtteranceCount == 0 && fallbackQueue.isEmpty() && neuralQueue.isEmpty()) {
                         finishSpeakingState()
                     }
                 }
@@ -264,10 +525,10 @@ class SolaceSpeechEngine(
         }
     }
 
-    private fun drainPendingToVisualCadence() {
-        while (pendingUtterances.isNotEmpty()) {
-            val (_, text) = pendingUtterances.removeFirst()
-            enqueueVisualCadence(text)
+    private fun drainPendingOnDeviceToVisualCadence() {
+        while (pendingOnDeviceUtterances.isNotEmpty()) {
+            val (display, _) = pendingOnDeviceUtterances.removeFirst()
+            enqueueVisualCadence(display)
         }
     }
 
@@ -290,7 +551,7 @@ class SolaceSpeechEngine(
                 }
                 delay(180L)
             }
-            if (activeUtteranceCount == 0) {
+            if (activeUtteranceCount == 0 && neuralQueue.isEmpty()) {
                 finishSpeakingState()
             }
         }
@@ -302,15 +563,27 @@ class SolaceSpeechEngine(
         return (wordCount * msPerWord).coerceAtLeast(1200L)
     }
 
-    private fun flushPendingUtterances() {
-        while (pendingUtterances.isNotEmpty()) {
-            val (_, text) = pendingUtterances.removeFirst()
-            speakQueued(text, flushExisting = false)
+    private fun flushPendingOnDeviceUtterances() {
+        while (pendingOnDeviceUtterances.isNotEmpty()) {
+            val (display, phonetic) = pendingOnDeviceUtterances.removeFirst()
+            speakOnDevice(display, phonetic, flushExisting = false)
         }
     }
 
     fun stopSpeaking() {
-        pendingUtterances.clear()
+        neuralConsumerJob?.cancel()
+        neuralConsumerJob = null
+        while (neuralQueue.isNotEmpty()) {
+            neuralQueue.removeFirst().audioDeferred.cancel()
+        }
+        try {
+            activeAudioTrack?.pause()
+            activeAudioTrack?.flush()
+            activeAudioTrack?.stop()
+        } catch (_: Exception) {
+        }
+
+        pendingOnDeviceUtterances.clear()
         fallbackQueue.clear()
         fallbackCadenceJob?.cancel()
         fallbackCadenceJob = null
@@ -327,7 +600,7 @@ class SolaceSpeechEngine(
         if (speakingPulseJob?.isActive == true) return
         speakingPulseJob = scope.launch {
             var t = 0f
-            while (isActive && _isSpeaking.value) {
+            while (isActive && _isSpeaking.value && activeAudioTrack == null) {
                 val harmonic = (
                     0.46f +
                         0.26f * sin(t * 7.8f) +
@@ -459,7 +732,6 @@ class SolaceSpeechEngine(
             _isListening.value = true
             speechRecognizer?.startListening(intent)
 
-            // Guard against emulators where RecognitionService binds but never responds
             listeningWatchdogJob = scope.launch {
                 delay(4000L)
                 if (_isListening.value && !readyFired) {
@@ -501,13 +773,27 @@ class SolaceSpeechEngine(
     }
 
     companion object {
-        fun sanitizeForSpeech(text: String): String {
+        private val SOLACE_PRONUNCIATION_REGEX = Regex("\\b[Ss][Oo][Ll][Aa][Cc][Ee](?=('s|’s|\\b))")
+
+        fun cleanDisplayText(text: String): String {
             return text
                 .replace(Regex("```[\\s\\S]*?```"), " ")
                 .replace(Regex("[`*_#~>]"), "")
                 .replace(Regex("\\[(.*?)]\\((.*?)\\)"), "$1")
                 .replace(Regex("\\s+"), " ")
                 .trim()
+        }
+
+        /**
+         * Ensures both Neural AI TTS and On-Device Android TTS pronounce "Solace"
+         * as "Sole Liss" (long 'O' as in "sole", followed by "liss").
+         */
+        fun applyPronunciationFixes(text: String): String {
+            return SOLACE_PRONUNCIATION_REGEX.replace(text, "Sole liss")
+        }
+
+        fun sanitizeForSpeech(text: String): String {
+            return applyPronunciationFixes(cleanDisplayText(text))
         }
     }
 }

@@ -44,14 +44,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.AssistantPhase
 import com.example.model.MatrixDensity
-import com.example.ui.theme.SolaceBlack
-import com.example.ui.theme.SolaceCyan
-import com.example.ui.theme.SolaceDimGrey
-import com.example.ui.theme.SolaceHairline
-import com.example.ui.theme.SolaceIceCyan
-import com.example.ui.theme.SolaceObsidian
-import com.example.ui.theme.SolaceSilver
-import com.example.ui.theme.SolaceWhite
+import com.example.ui.theme.LocalSolacePalette
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
@@ -61,7 +54,7 @@ import kotlin.math.sin
 /**
  * Futuristic reactive dot-matrix acoustic visualizer for SOLACE.
  * Dynamically displaces, scales, and illuminates a geometric grid of dots in real time
- * when SOLACE speaks, listens, or synthesizes a response.
+ * using the active SolacePalette color theme.
  */
 @Composable
 fun SolaceDotMatrix(
@@ -72,7 +65,8 @@ fun SolaceDotMatrix(
     onMatrixTap: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    // Continuous 60fps clock for seamless fluid wave propagation
+    val palette = LocalSolacePalette.current
+
     var elapsedSeconds by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(Unit) {
         var lastNanos = 0L
@@ -89,7 +83,7 @@ fun SolaceDotMatrix(
 
     val smoothEnergy by animateFloatAsState(
         targetValue = when (phase) {
-            AssistantPhase.SPEAKING -> voiceEnergy.coerceIn(0.28f, 1f)
+            AssistantPhase.SPEAKING -> voiceEnergy.coerceIn(0.24f, 1f)
             AssistantPhase.LISTENING -> voiceEnergy.coerceIn(0.20f, 1f)
             AssistantPhase.THINKING -> 0.45f
             AssistantPhase.IDLE -> 0.08f
@@ -99,9 +93,9 @@ fun SolaceDotMatrix(
     )
 
     val activeBorderColor = when (phase) {
-        AssistantPhase.SPEAKING, AssistantPhase.LISTENING -> SolaceCyan.copy(alpha = 0.45f)
-        AssistantPhase.THINKING -> SolaceIceCyan.copy(alpha = 0.30f)
-        AssistantPhase.IDLE -> SolaceHairline.copy(alpha = 0.75f)
+        AssistantPhase.SPEAKING, AssistantPhase.LISTENING -> palette.accent.copy(alpha = 0.48f)
+        AssistantPhase.THINKING -> palette.accentSoft.copy(alpha = 0.32f)
+        AssistantPhase.IDLE -> palette.hairline.copy(alpha = 0.78f)
     }
 
     val matrixDescription = stringResource(R.string.cd_dot_matrix)
@@ -113,8 +107,8 @@ fun SolaceDotMatrix(
             .background(
                 Brush.verticalGradient(
                     colors = listOf(
-                        SolaceObsidian,
-                        SolaceBlack
+                        palette.surface,
+                        palette.background
                     )
                 )
             )
@@ -128,7 +122,7 @@ fun SolaceDotMatrix(
             }
             .clickable(
                 interactionSource = interactionSource,
-                indication = ripple(color = SolaceCyan.copy(alpha = 0.25f)),
+                indication = ripple(color = palette.accent.copy(alpha = 0.25f)),
                 role = Role.Button,
                 onClick = onMatrixTap
             )
@@ -145,10 +139,10 @@ fun SolaceDotMatrix(
 
             val center = Offset(w / 2f, h * 0.46f)
 
-            // 1. Subtle radial cyan atmospheric glow behind active dots
+            // 1. Subtle radial theme-accent atmospheric glow behind active dots
             val glowRadius = (minOf(w, h) * (0.55f + smoothEnergy * 0.35f)).coerceAtLeast(1f)
             val glowAlpha = when (phase) {
-                AssistantPhase.SPEAKING -> 0.14f + smoothEnergy * 0.14f
+                AssistantPhase.SPEAKING -> 0.14f + smoothEnergy * 0.16f
                 AssistantPhase.LISTENING -> 0.10f + smoothEnergy * 0.12f
                 AssistantPhase.THINKING -> 0.10f
                 AssistantPhase.IDLE -> 0.04f
@@ -156,8 +150,8 @@ fun SolaceDotMatrix(
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        SolaceCyan.copy(alpha = glowAlpha),
-                        SolaceCyan.copy(alpha = glowAlpha * 0.25f),
+                        palette.accent.copy(alpha = glowAlpha),
+                        palette.accent.copy(alpha = glowAlpha * 0.25f),
                         Color.Transparent
                     ),
                     center = center,
@@ -171,20 +165,16 @@ fun SolaceDotMatrix(
             val reticleLen = 12.dp.toPx()
             val reticleStroke = 1.25.dp.toPx()
             val reticleColor = if (phase == AssistantPhase.IDLE) {
-                SolaceDimGrey.copy(alpha = 0.7f)
+                palette.dimGrey.copy(alpha = 0.7f)
             } else {
-                SolaceCyan.copy(alpha = 0.7f)
+                palette.accent.copy(alpha = 0.72f)
             }
-            // Top-left
             drawLine(reticleColor, Offset(0f, 0f), Offset(reticleLen, 0f), reticleStroke, StrokeCap.Round)
             drawLine(reticleColor, Offset(0f, 0f), Offset(0f, reticleLen), reticleStroke, StrokeCap.Round)
-            // Top-right
             drawLine(reticleColor, Offset(w, 0f), Offset(w - reticleLen, 0f), reticleStroke, StrokeCap.Round)
             drawLine(reticleColor, Offset(w, 0f), Offset(w, reticleLen), reticleStroke, StrokeCap.Round)
-            // Bottom-left
             drawLine(reticleColor, Offset(0f, h), Offset(reticleLen, h), reticleStroke, StrokeCap.Round)
             drawLine(reticleColor, Offset(0f, h), Offset(0f, h - reticleLen), reticleStroke, StrokeCap.Round)
-            // Bottom-right
             drawLine(reticleColor, Offset(w, h), Offset(w - reticleLen, h), reticleStroke, StrokeCap.Round)
             drawLine(reticleColor, Offset(w, h), Offset(w, h - reticleLen), reticleStroke, StrokeCap.Round)
 
@@ -242,7 +232,6 @@ fun SolaceDotMatrix(
                         }
 
                         AssistantPhase.SPEAKING -> {
-                            // Multi-harmonic fluid speech wave field driven by live vocal cadence
                             val wave1 = sin(nx * 4.2f - t * 6.4f)
                             val wave2 = sin(nx * 7.5f + t * 4.9f + ny * 2.1f) * 0.52f
                             val wave3 = cos(radialDist * 5.2f - t * 7.8f) * 0.36f
@@ -269,27 +258,26 @@ fun SolaceDotMatrix(
 
                     val dotColor = when {
                         intensity < 0.32f -> lerp(
-                            SolaceDimGrey,
-                            SolaceSilver,
+                            palette.dimGrey,
+                            palette.textSecondary,
                             ((intensity - 0.08f) / 0.24f).coerceIn(0f, 1f)
                         )
                         intensity < 0.74f -> lerp(
-                            SolaceSilver,
-                            SolaceCyan,
+                            palette.textSecondary,
+                            palette.accent,
                             ((intensity - 0.32f) / 0.42f).coerceIn(0f, 1f)
                         )
                         else -> lerp(
-                            SolaceCyan,
-                            SolaceWhite,
+                            palette.accent,
+                            palette.textPrimary,
                             ((intensity - 0.74f) / 0.26f).coerceIn(0f, 1f)
                         )
                     }
 
-                    // Soft cyan halo for energized dots when talking or listening
                     if (intensity > 0.52f && phase != AssistantPhase.IDLE) {
                         val haloAlpha = ((intensity - 0.52f) * 0.48f).coerceIn(0f, 0.30f)
                         drawCircle(
-                            color = SolaceCyan.copy(alpha = haloAlpha),
+                            color = palette.accent.copy(alpha = haloAlpha),
                             radius = dotRadius * 2.5f,
                             center = Offset(dotX, dotY)
                         )
@@ -314,9 +302,9 @@ fun SolaceDotMatrix(
             horizontalArrangement = Arrangement.Center
         ) {
             val statusDotColor = when (phase) {
-                AssistantPhase.SPEAKING, AssistantPhase.LISTENING -> SolaceCyan
-                AssistantPhase.THINKING -> SolaceIceCyan
-                AssistantPhase.IDLE -> SolaceDimGrey
+                AssistantPhase.SPEAKING, AssistantPhase.LISTENING -> palette.accent
+                AssistantPhase.THINKING -> palette.accentSoft
+                AssistantPhase.IDLE -> palette.dimGrey
             }
             Box(
                 modifier = Modifier
@@ -328,9 +316,9 @@ fun SolaceDotMatrix(
                 text = liveCaption,
                 style = MaterialTheme.typography.labelSmall,
                 color = if (phase == AssistantPhase.IDLE) {
-                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
+                    palette.textSecondary.copy(alpha = 0.75f)
                 } else {
-                    MaterialTheme.colorScheme.primary
+                    palette.accent
                 },
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

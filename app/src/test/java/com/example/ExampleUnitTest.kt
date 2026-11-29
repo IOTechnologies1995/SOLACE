@@ -1,16 +1,23 @@
 package com.example
 
-import org.junit.Assert.*
+import com.example.speech.SolaceSpeechEngine
+import org.junit.Assert.assertEquals
 import org.junit.Test
 
-/**
- * Example local unit test, which will execute on the development machine (host).
- *
- * See [testing documentation](http://d.android.com/tools/testing).
- */
 class ExampleUnitTest {
-  @Test
-  fun addition_isCorrect() {
-    assertEquals(4, 2 + 2)
-  }
+    @Test
+    fun solaceNameIsPhoneticizedAsSoleLiss() {
+        assertEquals(
+            "Hi, I am Sole liss and Sole liss's voice is ready.",
+            SolaceSpeechEngine.sanitizeForSpeech("Hi, I am **Solace** and SOLACE's voice is ready.")
+        )
+    }
+
+    @Test
+    fun markdownIsStrippedCleanlyForSpeech() {
+        assertEquals(
+            "Hello there, welcome to Sole liss.",
+            SolaceSpeechEngine.sanitizeForSpeech("### Hello *there*, welcome to [Solace](https://example.com).")
+        )
+    }
 }
