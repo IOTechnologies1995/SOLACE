@@ -158,10 +158,11 @@ data class SolaceSettings(
     val autoSpeak: Boolean = true,
     val voiceGender: VoiceGender = VoiceGender.FEMALE,
     val voiceProfile: VoiceProfile = VoiceProfile.AOEDE,
-    val voiceEngineMode: VoiceEngineMode = VoiceEngineMode.NEURAL_AI,
+    val voiceEngineMode: VoiceEngineMode = VoiceEngineMode.ON_DEVICE,
     val speechRate: Float = 1.00f,
     val speechPitch: Float = 1.00f,
     val matrixDensity: MatrixDensity = MatrixDensity.BALANCED,
     val conversationStyle: ConversationStyle = ConversationStyle.FLUID,
-    val themePreset: SolaceThemePreset = SolaceThemePreset.CYAN
+    val themePreset: SolaceThemePreset = SolaceThemePreset.CYAN,
+    val advancedModelEnabled: Boolean = false
 )
