@@ -333,6 +333,7 @@ fun SolaceScreen(
                 onSpeechPitchChange = viewModel::setSpeechPitch,
                 onMatrixDensityChange = viewModel::setMatrixDensity,
                 onStyleChange = viewModel::setConversationStyle,
+                onAdvancedModelChange = viewModel::setAdvancedModel,
                 onTestVoice = viewModel::testVoiceAndMatrix
             )
         }
