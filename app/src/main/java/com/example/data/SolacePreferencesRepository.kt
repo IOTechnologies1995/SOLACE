@@ -25,6 +25,7 @@ private val Context.solaceDataStore: DataStore<Preferences> by preferencesDataSt
 class SolacePreferencesRepository(private val context: Context) {
 
     private object Keys {
+        val ADVANCED_MODEL = booleanPreferencesKey("advanced_model")
         val AUTO_SPEAK = booleanPreferencesKey("auto_speak")
         val VOICE_GENDER = stringPreferencesKey("voice_gender")
         val VOICE_PROFILE = stringPreferencesKey("voice_profile")
@@ -51,11 +52,12 @@ class SolacePreferencesRepository(private val context: Context) {
 
         SolaceSettings(
             autoSpeak = prefs[Keys.AUTO_SPEAK] ?: true,
+            advancedModelEnabled = prefs[Keys.ADVANCED_MODEL] ?: false,
             voiceGender = gender,
             voiceProfile = resolvedProfile,
             voiceEngineMode = prefs[Keys.VOICE_ENGINE_MODE]
                 ?.let { name -> VoiceEngineMode.entries.find { it.name == name } }
-                ?: VoiceEngineMode.NEURAL_AI,
+                ?: VoiceEngineMode.ON_DEVICE,
             speechRate = (prefs[Keys.SPEECH_RATE] ?: 1.00f).coerceIn(0.75f, 1.35f),
             speechPitch = (prefs[Keys.SPEECH_PITCH] ?: 1.00f).coerceIn(0.80f, 1.20f),
             matrixDensity = prefs[Keys.MATRIX_DENSITY]
@@ -68,6 +70,10 @@ class SolacePreferencesRepository(private val context: Context) {
                 ?.let { name -> SolaceThemePreset.entries.find { it.name == name } }
                 ?: SolaceThemePreset.CYAN
         )
+    }
+
+    suspend fun setAdvancedModel(enabled: Boolean) {
+        context.solaceDataStore.edit { it[Keys.ADVANCED_MODEL] = enabled }
     }
 
     suspend fun setAutoSpeak(enabled: Boolean) {
