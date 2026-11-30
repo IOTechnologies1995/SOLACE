@@ -29,8 +29,8 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonElement
 
 private const val TAG = "SolaceAiRepository"
-private const val PRIMARY_MODEL = "gemini-3.8-flash"
-private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
+private const val PRIMARY_MODEL = "gemini-3.5-flash-lite"
+private const val FALLBACK_MODEL = "gemini-3.8-flash"
 
 sealed interface SolaceStreamEvent {
     data class TextChunk(val text: String) : SolaceStreamEvent
@@ -51,6 +51,7 @@ interface SolaceAiRepository {
 }
 
 class FirebaseSolaceAiRepository : SolaceAiRepository {
+    var advancedModelEnabled: Boolean = false
 
     private val solaceTools: List<Tool> by lazy {
         listOf(Tool.functionDeclarations(buildToolDeclarations()))
@@ -115,6 +116,7 @@ class FirebaseSolaceAiRepository : SolaceAiRepository {
         toolExecutor: SolaceToolExecutor
     ): Flow<SolaceStreamEvent> = kotlinx.coroutines.flow.channelFlow {
         val chatHistory = buildValidChatHistory(history)
+        val advanced = advancedModelEnabled
 
         if (BuildConfig.AXIS_DISTRIBUTION) {
             try {
@@ -145,7 +147,7 @@ class FirebaseSolaceAiRepository : SolaceAiRepository {
                 val producer = launch {
                     try {
                         withTimeout(60_000L) {
-                            runChatTurnWithTools(primaryModelFor(style), prompt, chatHistory, trackedExecutor).collect {
+                            runChatTurnWithTools(if (advanced) fallbackModelFor(style) else primaryModelFor(style), prompt, chatHistory, trackedExecutor).collect {
                                 emittedAnyEvent = true
                                 events.send(it)
                             }
@@ -163,8 +165,9 @@ class FirebaseSolaceAiRepository : SolaceAiRepository {
             }
         } catch (e: Exception) {
             if (e is CancellationException && e !is TimeoutCancellationException) throw e
-            if (emittedAnyEvent || toolStarted || !(e is TimeoutCancellationException || isHighDemandError(e))) {
+            if (!advanced || emittedAnyEvent || toolStarted || !(e is TimeoutCancellationException || isHighDemandError(e))) {
                 if (e is TimeoutCancellationException) throw IllegalStateException("Gemini response timed out after 60 seconds; no automatic retry after output or device actions.")
+                if (isQuotaError(e)) throw IllegalStateException("Gemini quota reached. Wait for the quota to reset or select Flash Lite if using Advanced mode.")
                 throw e
             }
             Log.w(TAG, "Primary model failed before output; trying fallback: " + e.javaClass.simpleName)
@@ -173,7 +176,7 @@ class FirebaseSolaceAiRepository : SolaceAiRepository {
                 val producer = launch {
                     try {
                         withTimeout(45_000L) {
-                            runChatTurnWithTools(fallbackModelFor(style), prompt, chatHistory, trackedExecutor).collect { events.send(it) }
+                            runChatTurnWithTools(primaryModelFor(style), prompt, chatHistory, trackedExecutor).collect { events.send(it) }
                         }
                         events.close()
                     } catch (e: Throwable) {
@@ -356,6 +359,11 @@ class FirebaseSolaceAiRepository : SolaceAiRepository {
             optionalParameters = listOf("voiceName")
         )
     )
+
+    private fun isQuotaError(e: Exception): Boolean {
+        val detail = (e.message.orEmpty() + " " + e.cause?.message.orEmpty()).lowercase()
+        return listOf("quota", "429", "resource exhausted", "resource_exhausted", "too many requests").any { detail.contains(it) }
+    }
 
     private fun isHighDemandError(e: Exception): Boolean {
         val text = buildString {
