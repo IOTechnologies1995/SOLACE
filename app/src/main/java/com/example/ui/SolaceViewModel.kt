@@ -173,6 +173,7 @@ class SolaceViewModel(
             var spokeFirstChunk = false
 
             try {
+                (aiRepository as? FirebaseSolaceAiRepository)?.advancedModelEnabled = currentSettings.advancedModelEnabled
                 aiRepository.streamReply(
                     prompt = cleanPrompt,
                     history = priorHistory,
@@ -557,6 +558,10 @@ class SolaceViewModel(
         viewModelScope.launch {
             preferencesRepository.setMatrixDensity(density)
         }
+    }
+
+    fun setAdvancedModel(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setAdvancedModel(enabled) }
     }
 
     fun setConversationStyle(style: ConversationStyle) {
