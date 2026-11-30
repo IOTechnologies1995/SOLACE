@@ -34,29 +34,33 @@ jobs:
         env:
           SOLACE_KEYSTORE: ${{ secrets.APK_KEYSTORE_BASE64 }}
         run: |
-          if [ -n "$SOLACE_KEYSTORE" ]; then
-            printf '%s' "$SOLACE_KEYSTORE" | base64 --decode > debug.keystore
-          elif [ ! -f debug.keystore ]; then
-            keytool -genkeypair -keystore debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=SOLACE Experimental"
+          if [ -z "$SOLACE_KEYSTORE" ]; then
+            echo "::error::Persistent signing key is required."
+            exit 1
           fi
+          printf '%s' "$SOLACE_KEYSTORE" | base64 --decode > debug.keystore
+          keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey
       - name: Prepare environment
         env:
           FIREBASE_CONFIG: ${{ secrets.FIREBASE_GOOGLE_SERVICES_JSON }}
         run: |
           [ -f .env ] || cp .env.example .env || touch .env
-          if [ -n "$FIREBASE_CONFIG" ]; then
-            printf '%s' "$FIREBASE_CONFIG" > app/google-services.json
+          if [ -z "$FIREBASE_CONFIG" ]; then
+            echo "::error::Firebase configuration is required."
+            exit 1
           fi
+          printf '%s' "$FIREBASE_CONFIG" > app/google-services.json
       - name: Compile APK
-        run: gradle :app:assembleDebug --no-daemon --no-configuration-cache -Djava.awt.headless=true -Pksp.useKSP2=true
+        run: gradle :app:assembleAxis --no-daemon --no-configuration-cache -Djava.awt.headless=true -Pksp.useKSP2=true
       - name: Prepare download
-        run: cp app/build/outputs/apk/debug/app-debug.apk SOLACE.apk
+        run: cp app/build/outputs/apk/axis/app-axis.apk SOLACE.apk
       - uses: actions/upload-artifact@v4
         with:
           name: SOLACE-APK
           path: SOLACE.apk
       - name: Publish experimental release
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "alpha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" SOLACE.apk --target "$GITHUB_SHA" --title "SOLACE Alpha ${GITHUB_RUN_NUMBER}" --prerelease --notes "Experimental debug APK. Without a persistent signing key, subsequent builds may require uninstalling the previous version."
+          gh release create "alpha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" SOLACE.apk --target "$GITHUB_SHA" --title "SOLACE Alpha ${GITHUB_RUN_NUMBER}" --prerelease --notes "AXIS pilot APK with persistent signing and Play Integrity."

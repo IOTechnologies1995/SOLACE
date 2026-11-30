@@ -628,6 +628,8 @@ class SolaceSpeechEngine(
         }
     }
 
+    private var recognitionSession = 0L
+
     fun startListening(
         onResult: (String) -> Unit,
         onError: (String) -> Unit
@@ -643,6 +645,8 @@ class SolaceSpeechEngine(
         _partialTranscript.value = ""
         listeningWatchdogJob?.cancel()
 
+        val session = ++recognitionSession
+        var completed = false
         try {
             speechRecognizer?.destroy()
             var readyFired = false
@@ -674,6 +678,8 @@ class SolaceSpeechEngine(
                     }
 
                     override fun onError(error: Int) {
+                        if (session != recognitionSession || completed) return
+                        completed = true
                         listeningWatchdogJob?.cancel()
                         _isListening.value = false
                         _voiceEnergy.value = 0f
@@ -684,13 +690,15 @@ class SolaceSpeechEngine(
                             SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Network error during voice capture."
                             SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that. Tap the mic or type below."
                             SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected. Tap the mic or type below."
-                            SpeechRecognizer.ERROR_CLIENT -> "Voice recognition isn't active on this device. Use the text box below."
+                            SpeechRecognizer.ERROR_CLIENT -> "Voice input session ended unexpectedly. Tap the mic to retry."
                             else -> "Voice input paused (code $error). You can type below."
                         }
                         onListeningError?.invoke(message)
                     }
 
                     override fun onResults(results: Bundle?) {
+                        if (session != recognitionSession || completed) return
+                        completed = true
                         listeningWatchdogJob?.cancel()
                         _isListening.value = false
                         _voiceEnergy.value = 0f
@@ -706,6 +714,7 @@ class SolaceSpeechEngine(
                     }
 
                     override fun onPartialResults(partialResults: Bundle?) {
+                        if (session != recognitionSession || completed) return
                         val partial = partialResults
                             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull()

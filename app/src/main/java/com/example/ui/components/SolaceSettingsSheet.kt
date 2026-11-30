@@ -68,7 +68,8 @@ fun SolaceSettingsSheet(
     onSpeechPitchChange: (Float) -> Unit,
     onMatrixDensityChange: (MatrixDensity) -> Unit,
     onStyleChange: (ConversationStyle) -> Unit,
-    onTestVoice: () -> Unit
+    onTestVoice: () -> Unit,
+    onAdvancedModelChange: (Boolean) -> Unit = {}
 ) {
     val palette = LocalSolacePalette.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -102,6 +103,15 @@ fun SolaceSettingsSheet(
                 )
             }
 
+            HorizontalDivider(color = palette.hairline)
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Advanced AI model", color = palette.textPrimary)
+                    Text(if (settings.advancedModelEnabled) "Gemini 3.8 Flash · limited quota" else "Gemini 3.5 Flash Lite · default", color = palette.textSecondary, style = MaterialTheme.typography.bodySmall)
+                }
+                Switch(checked = settings.advancedModelEnabled, onCheckedChange = onAdvancedModelChange)
+            }
             HorizontalDivider(color = palette.hairline)
 
             // 1. Color Theme Selector
