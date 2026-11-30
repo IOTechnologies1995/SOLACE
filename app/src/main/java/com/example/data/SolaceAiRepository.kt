@@ -1,6 +1,10 @@
 package com.example.data
 
 import android.util.Log
+import com.example.BuildConfig
+import com.google.firebase.appcheck.FirebaseAppCheck
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.TimeoutCancellationException
 import com.example.device.DeviceActionOutcome
 import com.example.model.ConversationStyle
 import com.example.model.ExecutedDeviceAction
@@ -18,7 +22,7 @@ import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withTimeout
@@ -109,38 +113,79 @@ class FirebaseSolaceAiRepository : SolaceAiRepository {
         history: List<SolaceMessage>,
         style: ConversationStyle,
         toolExecutor: SolaceToolExecutor
-    ): Flow<SolaceStreamEvent> = flow {
+    ): Flow<SolaceStreamEvent> = kotlinx.coroutines.flow.channelFlow {
         val chatHistory = buildValidChatHistory(history)
 
-        withTimeout(60_000L) {
-            var emittedAnyEvent = false
+        if (BuildConfig.AXIS_DISTRIBUTION) {
             try {
-                Log.d(TAG, "Streaming via $PRIMARY_MODEL (style=$style, historyTurns=${chatHistory.size})")
-                runChatTurnWithTools(
-                    model = primaryModelFor(style),
-                    prompt = prompt,
-                    chatHistory = chatHistory,
-                    toolExecutor = toolExecutor
-                ).collect { event ->
-                    emittedAnyEvent = true
-                    emit(event)
+                withTimeout(20_000L) {
+                    FirebaseAppCheck.getInstance().getAppCheckToken(false).await()
                 }
+                Log.i(TAG, "AXIS App Check preflight succeeded")
+            } catch (e: TimeoutCancellationException) {
+                throw IllegalStateException("Play Integrity token request timed out after 20 seconds. Check Firebase registration and device connectivity.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (!emittedAnyEvent && isHighDemandError(e)) {
-                    Log.w(TAG, "$PRIMARY_MODEL under high demand; falling back to $FALLBACK_MODEL", e)
-                    delay(350L)
-                    runChatTurnWithTools(
-                        model = fallbackModelFor(style),
-                        prompt = prompt,
-                        chatHistory = chatHistory,
-                        toolExecutor = toolExecutor
-                    ).collect { event ->
-                        emit(event)
+                Log.w(TAG, "AXIS App Check preflight failed: " + e.javaClass.simpleName)
+                throw IllegalStateException("Play Integrity token request failed (" + e.javaClass.simpleName + "). Check Firebase signing fingerprint and Play Integrity setup.")
+            }
+        }
+
+        // Keep flow emission in the original coroutine context.
+        var emittedAnyEvent = false
+        var toolStarted = false
+        val trackedExecutor = SolaceToolExecutor { name, args ->
+            toolStarted = true
+            toolExecutor.execute(name, args)
+        }
+        try {
+            kotlinx.coroutines.coroutineScope {
+                val events = kotlinx.coroutines.channels.Channel<SolaceStreamEvent>(kotlinx.coroutines.channels.Channel.RENDEZVOUS)
+                val producer = launch {
+                    try {
+                        withTimeout(60_000L) {
+                            runChatTurnWithTools(primaryModelFor(style), prompt, chatHistory, trackedExecutor).collect {
+                                emittedAnyEvent = true
+                                events.send(it)
+                            }
+                        }
+                        events.close()
+                    } catch (e: Throwable) {
+                        events.close(e)
                     }
-                } else {
-                    throw e
+                }
+                try {
+                    for (event in events) send(event)
+                } finally {
+                    producer.cancel()
+                }
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException && e !is TimeoutCancellationException) throw e
+            if (emittedAnyEvent || toolStarted || !(e is TimeoutCancellationException || isHighDemandError(e))) {
+                if (e is TimeoutCancellationException) throw IllegalStateException("Gemini response timed out after 60 seconds; no automatic retry after output or device actions.")
+                throw e
+            }
+            Log.w(TAG, "Primary model failed before output; trying fallback: " + e.javaClass.simpleName)
+            kotlinx.coroutines.coroutineScope {
+                val events = kotlinx.coroutines.channels.Channel<SolaceStreamEvent>(kotlinx.coroutines.channels.Channel.RENDEZVOUS)
+                val producer = launch {
+                    try {
+                        withTimeout(45_000L) {
+                            runChatTurnWithTools(fallbackModelFor(style), prompt, chatHistory, trackedExecutor).collect { events.send(it) }
+                        }
+                        events.close()
+                    } catch (e: Throwable) {
+                        events.close(e)
+                    }
+                }
+                try {
+                    for (event in events) send(event)
+                } catch (e: TimeoutCancellationException) {
+                    throw IllegalStateException("Gemini primary and fallback requests timed out. App Check preflight completed for AXIS.")
+                } finally {
+                    producer.cancel()
                 }
             }
         }
